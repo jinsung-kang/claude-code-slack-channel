@@ -84,6 +84,8 @@ interface Config {
   stickyThreads: boolean
   /** Fenced code blocks with at least this many lines are uploaded as Slack snippets. 0 = off. */
   snippetMinLines: number
+  /** Per-message sender name override (needs `chat:write.customize`). Empty = bot's profile name. */
+  displayName: string
 }
 
 function loadEnv(): Config {
@@ -164,7 +166,17 @@ function loadEnv(): Config {
   const snippetMinLines =
     Number.isInteger(snippetRaw) && snippetRaw > 0 && snippetRaw <= 1000 ? snippetRaw : 0
 
-  return { botToken, appToken, allowedChannels, watchUserIds, stickyThreads, snippetMinLines }
+  const displayName = envFirst('SLACK_DISPLAY_NAME').trim()
+
+  return {
+    botToken,
+    appToken,
+    allowedChannels,
+    watchUserIds,
+    stickyThreads,
+    snippetMinLines,
+    displayName,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +429,10 @@ function runClaude(
 // Slack helpers
 // ---------------------------------------------------------------------------
 
+// Set once at boot from SLACK_DISPLAY_NAME. Slack clients can keep showing a
+// bot's old name after a rename; passing `username` on every post pins it.
+let postUsername: string | undefined
+
 async function postChunks(
   web: WebClient,
   channel: string,
@@ -429,6 +445,7 @@ async function postChunks(
         channel,
         thread_ts: threadTs,
         text: piece,
+        ...(postUsername ? { username: postUsername } : {}),
         unfurl_links: false,
         unfurl_media: false,
       })
@@ -917,6 +934,7 @@ async function main(): Promise<void> {
     void saveSessions(sessions)
   }
 
+  postUsername = cfg.displayName || undefined
   const web = new WebClient(cfg.botToken)
   const socket = new SocketModeClient({ appToken: cfg.appToken })
 
@@ -939,7 +957,7 @@ async function main(): Promise<void> {
     `[bridge] watched users (bot-post @mentions): ${[...cfg.watchUserIds].join(', ') || '(off)'}`,
   )
   console.error(
-    `[bridge] sticky threads: ${cfg.stickyThreads ? 'on' : 'off'}, snippet min lines: ${cfg.snippetMinLines || 'off'}`,
+    `[bridge] sticky threads: ${cfg.stickyThreads ? 'on' : 'off'}, snippet min lines: ${cfg.snippetMinLines || 'off'}, display name: ${cfg.displayName || '(bot profile)'}`,
   )
   console.error(`[bridge] claude -p cwd: ${CLAUDE_CWD}`)
   console.error(`[bridge] state dir: ${STATE_DIR}`)

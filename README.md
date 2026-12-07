@@ -35,6 +35,7 @@ Slack workspace ──▶ Socket Mode ──▶ index.ts ──spawn──▶ cl
    - `reactions:write` — add 👀 / ✅ / ⚠️ reactions
    - `channels:history`, `groups:history` — *(only for `WATCH_USER_IDS` / `STICKY_THREADS`)* read channel messages in public/private channels
    - `files:write` — *(only for `SNIPPET_MIN_LINES`)* upload long code blocks as snippets
+   - `chat:write.customize` — *(only for `SLACK_DISPLAY_NAME`)* set the sender name on each post
 4. **Event Subscriptions**: subscribe to bot event `app_mention`. For `WATCH_USER_IDS` / `STICKY_THREADS`, also subscribe to `message.channels` and `message.groups`, then reinstall the app.
 5. **Install to Workspace**. Copy the Bot User OAuth Token (`xoxb-…`).
 6. `/invite @your-bot` in each channel you plan to allow.
@@ -173,6 +174,7 @@ Lid close / lid open is handled automatically by the `@slack/socket-mode` librar
 | `WATCH_USER_IDS` | — (off) | Comma-separated Slack user IDs (`U…`). A **bot-posted** message in an allowed channel that @mentions one of them (e.g. an alert bot, or a teammate asking through Claude in Slack) is handed to `claude -p` and answered in its thread — no @mention of this bot needed. Needs the extra scopes/events above. |
 | `STICKY_THREADS` | off | `1` → once the bot has answered in a thread, human replies there are handled without re-mentioning it. Replies that @mention someone else are left alone; bots must always mention. Needs the same scopes/events as `WATCH_USER_IDS`. |
 | `SNIPPET_MIN_LINES` | off | e.g. `20` → fenced code blocks with a known language tag and at least this many lines are posted as syntax-highlighted Slack snippets in the thread. Needs `files:write`; falls back to inline on upload failure. |
+| `SLACK_DISPLAY_NAME` | — (bot profile name) | Sender name passed as `username` on every text post. Useful when Slack keeps showing a bot's old name after a rename. Needs `chat:write.customize`. Snippet uploads still show the bot profile name. |
 | `CLAUDE_CWD` | `process.cwd()` at boot | Working directory for spawned `claude -p`. Also the base for `STATE_DIR`. |
 | `SLACK_STATE_DIR` | `<CLAUDE_CWD>/.claude/channels/slack` | Override the state directory |
 | `CLAUDE_BIN` | `claude` | Path to the Claude CLI if not on `PATH` |

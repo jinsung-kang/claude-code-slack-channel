@@ -41,12 +41,13 @@ CLAUDE_CWD=/abs/path         # where `claude -p` runs (default: process.cwd() at
 WATCH_USER_IDS=U0123ABCD    # bot posts @mentioning these users also trigger claude -p (default: off)
 STICKY_THREADS=1             # human replies in a thread the bridge answered need no re-mention (default: off)
 SNIPPET_MIN_LINES=20         # tagged code blocks this long are uploaded as Slack snippets (default: off)
+SLACK_DISPLAY_NAME=진성봇     # sender name on every post (needs chat:write.customize; default: bot profile name)
 SLACK_STATE_DIR=/custom/dir  # override state directory (default: <CLAUDE_CWD>/.claude/channels/slack)
 ```
 
 ## Slack App Scopes
 
-Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS` / `STICKY_THREADS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. For `SNIPPET_MIN_LINES`: add `files:write`. Socket Mode: enabled (generate an app-level token with `connections:write`).
+Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS` / `STICKY_THREADS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. For `SNIPPET_MIN_LINES`: add `files:write`. For `SLACK_DISPLAY_NAME`: add `chat:write.customize`. Socket Mode: enabled (generate an app-level token with `connections:write`).
 
 ## State Layout
 
