@@ -39,12 +39,14 @@ CLAUDE_TIMEOUT_MS=600000     # per-invocation timeout (default 10 min)
 SESSION_MAX_AGE_MS=604800000 # drop session entries older than this at boot (default 7d; 0 disables)
 CLAUDE_CWD=/abs/path         # where `claude -p` runs (default: process.cwd() at boot)
 WATCH_USER_IDS=U0123ABCD    # bot posts @mentioning these users also trigger claude -p (default: off)
+STICKY_THREADS=1             # human replies in a thread the bridge answered need no re-mention (default: off)
+SNIPPET_MIN_LINES=20         # tagged code blocks this long are uploaded as Slack snippets (default: off)
 SLACK_STATE_DIR=/custom/dir  # override state directory (default: <CLAUDE_CWD>/.claude/channels/slack)
 ```
 
 ## Slack App Scopes
 
-Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. Socket Mode: enabled (generate an app-level token with `connections:write`).
+Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS` / `STICKY_THREADS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. For `SNIPPET_MIN_LINES`: add `files:write`. Socket Mode: enabled (generate an app-level token with `connections:write`).
 
 ## State Layout
 
@@ -61,10 +63,12 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 ## Behavior Notes
 
 - **Triggers**: `app_mention`, and (if `WATCH_USER_IDS` set) `message` events where `bot_id` ≠ self and the flattened text/attachments/blocks contain `<@WATCH_USER_ID>` — covers alert bots and people posting via Claude in Slack. Prompt gets `<trigger>watched_bot</trigger>` + `<bot_id>`. In-memory `channel:ts` dedupe so a message hitting both triggers runs once. Edits/deletes (other subtypes) ignored. DMs / human ambient messages ignored.
+- **Sticky threads** (`STICKY_THREADS=1`): a human reply (no `bot_id`) in a thread present in `sessions` or engaged this process lifetime triggers `claude -p` (`<trigger>sticky_thread</trigger>`). Skipped if it @mentions the bridge (app_mention handles it) or @mentions any other user (addressed to someone else). Bots never get sticky treatment.
+- **Code snippets** (`SNIPPET_MIN_LINES=N`): fenced blocks with an allowlisted language tag and ≥ N lines are cut from the reply, replaced by `_[code: snippet-1.ts — attached below]_`, and uploaded via `files.uploadV2` (`content`, never a path) into the thread. Upload failure (e.g. missing `files:write`) → the block is posted inline instead.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log).
 - **Resume failure** (session expired / not found) → map entry cleared, invocation retried without `--resume`, user sees `_(previous session is gone — starting a new conversation)_` in the thread.
 - **Timeout** (`CLAUDE_TIMEOUT_MS`) → child killed via `AbortController`, error posted to thread.
-- **Parallel spawn** — each mention runs independently; a long claude call on thread A does not block a mention on thread B.
+- **Parallel spawn** — each thread runs independently; a long claude call on thread A does not block thread B. Runs on the *same* thread are serialized (per-thread promise queue) so two `--resume`s never fork one session; the 👀 reaction is added immediately, before the wait.
 - **Attachments** — not supported; bot posts a heads-up and processes the text only.
 - **`claude -p` output** is parsed as JSON (`{ result, session_id, ... }`), so `--output-format json` is non-optional.
 - **Working directory** — `claude -p` is spawned with `cwd = CLAUDE_CWD` (env override) or the bridge's own `process.cwd()` captured at boot. To review a specific repo, start the bridge from that repo: `cd ~/Project/payhere-work-review && bun run start`.

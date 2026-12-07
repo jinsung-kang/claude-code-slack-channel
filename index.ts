@@ -80,6 +80,10 @@ interface Config {
   allowedChannels: Set<string>
   /** Slack user IDs whose @mention inside a *bot-posted* message triggers claude -p. */
   watchUserIds: Set<string>
+  /** Human replies in a thread the bridge already answered trigger claude -p without a re-mention. */
+  stickyThreads: boolean
+  /** Fenced code blocks with at least this many lines are uploaded as Slack snippets. 0 = off. */
+  snippetMinLines: number
 }
 
 function loadEnv(): Config {
@@ -155,7 +159,12 @@ function loadEnv(): Config {
       .filter((s) => s.length > 0),
   )
 
-  return { botToken, appToken, allowedChannels, watchUserIds }
+  const stickyThreads = /^(1|true|yes|on)$/i.test(envFirst('STICKY_THREADS'))
+  const snippetRaw = Number(envFirst('SNIPPET_MIN_LINES'))
+  const snippetMinLines =
+    Number.isInteger(snippetRaw) && snippetRaw > 0 && snippetRaw <= 1000 ? snippetRaw : 0
+
+  return { botToken, appToken, allowedChannels, watchUserIds, stickyThreads, snippetMinLines }
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +442,88 @@ async function postChunks(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Code snippets: long fenced blocks → Slack file snippets (syntax highlighted)
+// ---------------------------------------------------------------------------
+
+// Language tag → file extension. Slack highlights a snippet by the extension
+// of its filename; an unknown/missing tag keeps the block inline. A Map (not
+// an object literal) so tags like `constructor` can't hit prototype keys.
+const SNIPPET_EXT = new Map<string, string>([
+  ['ts', 'ts'], ['typescript', 'ts'], ['tsx', 'tsx'],
+  ['js', 'js'], ['javascript', 'js'], ['jsx', 'jsx'],
+  ['kt', 'kt'], ['kotlin', 'kt'], ['kts', 'kts'],
+  ['java', 'java'], ['py', 'py'], ['python', 'py'],
+  ['go', 'go'], ['rs', 'rs'], ['rust', 'rs'],
+  ['rb', 'rb'], ['ruby', 'rb'], ['swift', 'swift'],
+  ['c', 'c'], ['cpp', 'cpp'], ['cs', 'cs'], ['csharp', 'cs'],
+  ['php', 'php'], ['scala', 'scala'], ['dart', 'dart'],
+  ['sh', 'sh'], ['bash', 'sh'], ['zsh', 'sh'], ['shell', 'sh'],
+  ['sql', 'sql'], ['json', 'json'], ['yaml', 'yaml'], ['yml', 'yaml'],
+  ['toml', 'toml'], ['xml', 'xml'], ['html', 'html'], ['css', 'css'],
+  ['scss', 'scss'], ['md', 'md'], ['markdown', 'md'],
+  ['diff', 'diff'], ['patch', 'diff'], ['dockerfile', 'dockerfile'],
+  ['graphql', 'graphql'], ['proto', 'proto'], ['groovy', 'groovy'],
+])
+
+interface Snippet {
+  filename: string
+  content: string
+  /** The original fenced block, posted inline if the upload fails. */
+  original: string
+}
+
+/**
+ * Pull fenced code blocks (```lang … ```) with a known language tag and at
+ * least `minLines` body lines out of `text`, replacing each with a short
+ * placeholder. Untagged, unknown-tag, short and unclosed blocks stay inline.
+ */
+function extractSnippets(text: string, minLines: number): { text: string; snippets: Snippet[] } {
+  if (minLines <= 0) return { text, snippets: [] }
+  const snippets: Snippet[] = []
+  const out = text.replace(
+    /^```([A-Za-z0-9_+-]*)[^\n]*\n([\s\S]*?)\n```[ \t]*$/gm,
+    (whole, lang: string, body: string) => {
+      const ext = SNIPPET_EXT.get(lang.toLowerCase())
+      if (!ext || body.split('\n').length < minLines) return whole
+      const filename = `snippet-${snippets.length + 1}.${ext}`
+      snippets.push({ filename, content: body, original: whole })
+      return `_[code: ${filename} — attached below]_`
+    },
+  )
+  return { text: out, snippets }
+}
+
+/** Post a reply: text chunks first, then any long code blocks as snippets. */
+async function postReply(
+  rt: Runtime,
+  channel: string,
+  threadTs: string,
+  body: string,
+): Promise<void> {
+  const { text, snippets } = extractSnippets(body, rt.cfg.snippetMinLines)
+  await postChunks(rt.web, channel, threadTs, text)
+  for (const sn of snippets) {
+    try {
+      await rt.web.files.uploadV2({
+        channel_id: channel,
+        thread_ts: threadTs,
+        content: sn.content,
+        filename: sn.filename,
+        title: sn.filename,
+      })
+    } catch (err) {
+      // Most likely a missing `files:write` scope — fall back to inline so
+      // the user still gets the code.
+      console.error(
+        `[bridge] snippet upload failed (${sn.filename}), posting inline:`,
+        err instanceof Error ? err.message : err,
+      )
+      await postChunks(rt.web, channel, threadTs, sn.original)
+    }
+  }
+}
+
 async function addReaction(
   web: WebClient,
   channel: string,
@@ -468,7 +559,52 @@ interface Runtime {
 // Bot-message watch: bot posts that @mention a watched user
 // ---------------------------------------------------------------------------
 
-type Trigger = 'app_mention' | 'watched_bot'
+type Trigger = 'app_mention' | 'watched_bot' | 'sticky_thread'
+
+// Threads the bridge has engaged this process lifetime (in addition to the
+// persisted `sessions` map, which is only written after claude -p finishes).
+// Lets a follow-up typed while the first run is still going count as sticky.
+const engagedThreads = new Set<string>()
+
+// Per-thread serialization: two runs on the same thread would both
+// `--resume` the same session and fork it. Chain them instead; different
+// threads still run in parallel.
+const threadQueues = new Map<string, Promise<void>>()
+function runInThreadQueue(key: string, fn: () => Promise<void>): Promise<void> {
+  const prev = threadQueues.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => {}).then(fn)
+  const tail = next.catch(() => {})
+  threadQueues.set(key, tail)
+  void tail.then(() => {
+    if (threadQueues.get(key) === tail) threadQueues.delete(key)
+  })
+  return next
+}
+
+/**
+ * `message` event filter for STICKY_THREADS: a human reply (no bot_id) inside
+ * a thread the bridge already answered, that neither @mentions the bridge
+ * (app_mention covers that) nor addresses some other user instead.
+ */
+function matchStickyThreadMessage(rt: Runtime, ev: Record<string, unknown>): boolean {
+  if (!rt.cfg.stickyThreads) return false
+  const subtype = ev['subtype'] as string | undefined
+  if (subtype !== undefined && subtype !== 'thread_broadcast') return false
+  if (ev['bot_id']) return false // bots must always @mention
+  const user = ev['user'] as string | undefined
+  if (!user || user === rt.botUserId) return false
+  const channel = ev['channel'] as string
+  const ts = ev['ts'] as string
+  const threadTs = ev['thread_ts'] as string | undefined
+  if (!threadTs || threadTs === ts) return false // top-level post, not a reply
+  const key = threadKey(channel, threadTs)
+  if (!rt.sessions.has(key) && !engagedThreads.has(key)) return false
+  const text = (ev['text'] as string | undefined) ?? ''
+  if (text.includes(`<@${rt.botUserId}>`)) return false // app_mention handles it
+  // `<@U_colleague> 이거 봐줘` is addressed to someone else — stay out.
+  if (/<@[UW][A-Z0-9]+(\|[^>]*)?>/.test(text)) return false
+  return true
+}
 
 // Dedupe across event types. A bot message that @mentions both the bridge
 // bot and a watched user arrives as `app_mention` AND `message` — process it
@@ -676,10 +812,23 @@ async function handleMention(
   }
 
   const key = threadKey(channel, threadTs)
-  const prior = rt.sessions.get(key)
+  engagedThreads.add(key)
   // Immediate ack: tells the user the bridge received the mention and is
-  // working on it, before claude -p produces any output.
+  // working on it — before waiting on any earlier run in the same thread.
   void addReaction(rt.web, channel, ts, 'eyes')
+  await runInThreadQueue(key, () =>
+    runAndReply(rt, { channel, ts, threadTs, key, prompt, userText }),
+  )
+}
+
+async function runAndReply(
+  rt: Runtime,
+  a: { channel: string; ts: string; threadTs: string; key: string; prompt: string; userText: string },
+): Promise<void> {
+  const { channel, ts, threadTs, key, prompt, userText } = a
+  // Read the session *after* the queue wait so a follow-up resumes the
+  // session the previous run just saved.
+  const prior = rt.sessions.get(key)
 
   console.error(
     `[bridge] claude -p start channel=${channel} thread=${threadTs} resume=${prior ?? 'none'} user_text_len=${userText.length}`,
@@ -722,7 +871,7 @@ async function handleMention(
   void saveSessions(rt.sessions)
 
   const body = outcome.result.trim()
-  await postChunks(rt.web, channel, threadTs, body.length > 0 ? body : '_(empty response)_')
+  await postReply(rt, channel, threadTs, body.length > 0 ? body : '_(empty response)_')
   void addReaction(rt.web, channel, ts, 'white_check_mark')
   console.error(
     `[bridge] claude -p ok channel=${channel} thread=${threadTs} session=${outcome.sessionId} out_len=${body.length}`,
@@ -782,6 +931,9 @@ async function main(): Promise<void> {
   console.error(
     `[bridge] watched users (bot-post @mentions): ${[...cfg.watchUserIds].join(', ') || '(off)'}`,
   )
+  console.error(
+    `[bridge] sticky threads: ${cfg.stickyThreads ? 'on' : 'off'}, snippet min lines: ${cfg.snippetMinLines || 'off'}`,
+  )
   console.error(`[bridge] claude -p cwd: ${CLAUDE_CWD}`)
   console.error(`[bridge] state dir: ${STATE_DIR}`)
   console.error(`[bridge] sessions loaded: ${sessions.size}`)
@@ -818,14 +970,23 @@ async function main(): Promise<void> {
     await ack()
     if (!event) return
     const ev = event as Record<string, unknown>
-    const text = matchWatchedBotMessage(rt, ev)
-    if (text === null) return
-    handleMention(rt, ev, 'watched_bot', text).catch((err) => {
+    let trigger: Trigger
+    let text: string | undefined
+    const botText = matchWatchedBotMessage(rt, ev)
+    if (botText !== null) {
+      trigger = 'watched_bot'
+      text = botText
+    } else if (matchStickyThreadMessage(rt, ev)) {
+      trigger = 'sticky_thread'
+    } else {
+      return
+    }
+    handleMention(rt, ev, trigger, text).catch((err) => {
       const channel = ev['channel'] as string
       const ts = ev['ts'] as string
       const threadTs = (ev['thread_ts'] as string | undefined) ?? ts
       console.error(
-        '[bridge] handleMention(watched_bot) threw:',
+        `[bridge] handleMention(${trigger}) threw:`,
         err instanceof Error ? err.stack ?? err.message : err,
       )
       void postChunks(
