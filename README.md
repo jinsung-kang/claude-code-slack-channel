@@ -197,7 +197,7 @@ At boot the bridge prunes entries whose Slack `thread_ts` is older than `SESSION
 
 ## Behavior notes
 
-- **Triggers**: `app_mention` (the bot is explicitly `@` mentioned), plus — when `WATCH_USER_IDS` is set — bot-posted messages (any `bot_id` other than this bridge) that @mention a watched user. Text from `attachments` / `blocks` is flattened into the prompt. A message hitting both triggers runs once. DMs / human ambient messages are ignored.
+- **Triggers**: `app_mention` (the bot is explicitly `@` mentioned), plus — when `WATCH_USER_IDS` is set — messages posted by a bot or app (a `bot_id`, or an `app_id` for people posting through an app such as the Claude connector; never this bridge's own) that @mention a watched user. Text from `attachments` / `blocks` is flattened into the prompt. A message hitting both triggers runs once. DMs / human ambient messages are ignored.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log only).
 - **Thread continuity**: the first mention in a thread creates a new Claude session; subsequent mentions in that same thread reuse it via `--resume <session_id>`.
 - **Session retention**: at boot, any `sessions.json` entry whose Slack `thread_ts` is older than `SESSION_MAX_AGE_MS` (default **7 days**) is dropped. This keeps the map from growing unbounded as old threads fall out of use. A log line `[bridge] pruned N stale session entries (older than 7d)` is emitted only when something was actually removed. Re-mentioning a pruned thread simply starts a fresh Claude session there. Set `SESSION_MAX_AGE_MS=0` to keep everything forever.

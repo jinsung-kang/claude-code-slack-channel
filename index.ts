@@ -680,7 +680,10 @@ function collectBotText(ev: Record<string, unknown>): string {
 
 /**
  * `message` event filter. Returns the flattened text when the event is a
- * fresh bot post (not ours) that @mentions one of `WATCH_USER_IDS`.
+ * fresh bot- or app-posted message (not ours) that @mentions one of
+ * `WATCH_USER_IDS`. "App-posted" covers a person posting through an app on
+ * their own token (e.g. the Claude connector): such messages carry `app_id`
+ * and the human's `user`, but no `bot_id`.
  */
 function matchWatchedBotMessage(rt: Runtime, ev: Record<string, unknown>): string | null {
   if (rt.cfg.watchUserIds.size === 0) return null
@@ -690,7 +693,10 @@ function matchWatchedBotMessage(rt: Runtime, ev: Record<string, unknown>): strin
     return null
   }
   const botId = ev['bot_id'] as string | undefined
-  if (!botId || botId === rt.selfBotId) return null
+  const appId = ev['app_id'] as string | undefined
+  if (!botId && !appId) return null // plain human post
+  if (botId && botId === rt.selfBotId) return null // our own reply
+  if (ev['user'] && ev['user'] === rt.botUserId) return null // ours, no bot_id
   const text = collectBotText(ev)
   for (const uid of rt.cfg.watchUserIds) {
     if (text.includes(`<@${uid}>`) || text.includes(`<@${uid}|`)) return text
@@ -780,6 +786,7 @@ async function handleMention(
     `  <message_ts>${ts}</message_ts>`,
     `  <user_id>${user ?? 'unknown'}</user_id>`,
     ...(botId ? [`  <bot_id>${botId}</bot_id>`] : []),
+    ...(ev['app_id'] ? [`  <app_id>${ev['app_id'] as string}</app_id>`] : []),
     `  <trigger>${trigger}</trigger>`,
     '</slack_context>',
     '',
@@ -794,8 +801,8 @@ async function handleMention(
     ...(trigger === 'watched_bot'
       ? [
           '',
-          'This message was posted by a bot (or by a person through a bot such',
-          'as Claude) and mentions the bridge owner — nobody @mentioned you',
+          'This message was posted by a bot or app (or by a person through an',
+          'app such as Claude) and mentions the bridge owner — nobody @mentioned you',
           'directly. Handle the request/alert in <user_message> on the',
           "owner's behalf; if there is nothing actionable, reply briefly saying so.",
         ]
