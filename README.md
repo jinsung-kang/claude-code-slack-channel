@@ -33,7 +33,8 @@ Slack workspace ──▶ Socket Mode ──▶ index.ts ──spawn──▶ cl
    - `app_mentions:read` — receive @mention events
    - `chat:write` — post replies
    - `reactions:write` — add 👀 / ✅ / ⚠️ reactions
-4. **Event Subscriptions**: subscribe to bot event `app_mention`.
+   - `channels:history`, `groups:history` — *(only for `WATCH_USER_IDS`)* read bot posts in public/private channels
+4. **Event Subscriptions**: subscribe to bot event `app_mention`. For `WATCH_USER_IDS`, also subscribe to `message.channels` and `message.groups`, then reinstall the app.
 5. **Install to Workspace**. Copy the Bot User OAuth Token (`xoxb-…`).
 6. `/invite @your-bot` in each channel you plan to allow.
 7. Copy channel IDs from the Slack channel details panel (top, after the name).
@@ -168,6 +169,7 @@ Lid close / lid open is handled automatically by the `@slack/socket-mode` librar
 | `SLACK_BOT_TOKEN` | — (required, in `.env`) | `xoxb-…` bot token |
 | `SLACK_APP_TOKEN` | — (required, in `.env`) | `xapp-…` app-level token for Socket Mode |
 | `ALLOWED_CHANNELS` | — (required, in `.env` or env) | Comma-separated list of channel IDs the bot will respond in |
+| `WATCH_USER_IDS` | — (off) | Comma-separated Slack user IDs (`U…`). A **bot-posted** message in an allowed channel that @mentions one of them (e.g. an alert bot, or a teammate asking through Claude in Slack) is handed to `claude -p` and answered in its thread — no @mention of this bot needed. Needs the extra scopes/events above. |
 | `CLAUDE_CWD` | `process.cwd()` at boot | Working directory for spawned `claude -p`. Also the base for `STATE_DIR`. |
 | `SLACK_STATE_DIR` | `<CLAUDE_CWD>/.claude/channels/slack` | Override the state directory |
 | `CLAUDE_BIN` | `claude` | Path to the Claude CLI if not on `PATH` |
@@ -192,7 +194,7 @@ At boot the bridge prunes entries whose Slack `thread_ts` is older than `SESSION
 
 ## Behavior notes
 
-- **Only `app_mention` events are handled.** DMs / ambient channel messages are ignored by design. The bot must be explicitly `@` mentioned.
+- **Triggers**: `app_mention` (the bot is explicitly `@` mentioned), plus — when `WATCH_USER_IDS` is set — bot-posted messages (any `bot_id` other than this bridge) that @mention a watched user. Text from `attachments` / `blocks` is flattened into the prompt. A message hitting both triggers runs once. DMs / human ambient messages are ignored.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log only).
 - **Thread continuity**: the first mention in a thread creates a new Claude session; subsequent mentions in that same thread reuse it via `--resume <session_id>`.
 - **Session retention**: at boot, any `sessions.json` entry whose Slack `thread_ts` is older than `SESSION_MAX_AGE_MS` (default **7 days**) is dropped. This keeps the map from growing unbounded as old threads fall out of use. A log line `[bridge] pruned N stale session entries (older than 7d)` is emitted only when something was actually removed. Re-mentioning a pruned thread simply starts a fresh Claude session there. Set `SESSION_MAX_AGE_MS=0` to keep everything forever.

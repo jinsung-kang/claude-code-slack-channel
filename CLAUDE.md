@@ -38,12 +38,13 @@ CLAUDE_BIN=claude            # path to claude CLI if not on PATH
 CLAUDE_TIMEOUT_MS=600000     # per-invocation timeout (default 10 min)
 SESSION_MAX_AGE_MS=604800000 # drop session entries older than this at boot (default 7d; 0 disables)
 CLAUDE_CWD=/abs/path         # where `claude -p` runs (default: process.cwd() at boot)
+WATCH_USER_IDS=U0123ABCD    # bot posts @mentioning these users also trigger claude -p (default: off)
 SLACK_STATE_DIR=/custom/dir  # override state directory (default: <CLAUDE_CWD>/.claude/channels/slack)
 ```
 
 ## Slack App Scopes
 
-Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. Socket Mode: enabled (generate an app-level token with `connections:write`).
+Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. Socket Mode: enabled (generate an app-level token with `connections:write`).
 
 ## State Layout
 
@@ -59,7 +60,7 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 
 ## Behavior Notes
 
-- **Only `app_mention` events** are handled. DMs / ambient messages are ignored by design.
+- **Triggers**: `app_mention`, and (if `WATCH_USER_IDS` set) `message` events where `bot_id` ≠ self and the flattened text/attachments/blocks contain `<@WATCH_USER_ID>` — covers alert bots and people posting via Claude in Slack. Prompt gets `<trigger>watched_bot</trigger>` + `<bot_id>`. In-memory `channel:ts` dedupe so a message hitting both triggers runs once. Edits/deletes (other subtypes) ignored. DMs / human ambient messages ignored.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log).
 - **Resume failure** (session expired / not found) → map entry cleared, invocation retried without `--resume`, user sees `_(previous session is gone — starting a new conversation)_` in the thread.
 - **Timeout** (`CLAUDE_TIMEOUT_MS`) → child killed via `AbortController`, error posted to thread.
@@ -74,4 +75,4 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 - `.env` chmod 0o600 every boot; tokens never logged.
 - `spawn` uses positional args (`shell: false`) — no shell metacharacter interpretation of Slack message text.
 - `@mention` text is passed verbatim as the Claude prompt. Anyone who can mention the bot in an allowed channel can invoke `claude -p` with arbitrary prompt content (**prompt-injection scope** is the set of people allowed into the channel). Treat `ALLOWED_CHANNELS` as a trust boundary accordingly — don't add a public channel.
-- Self-echo guard: `bot_id === selfBotId` → drop. Peer-bot @mentions are currently processed (rare because `app_mention` only fires on explicit mentions).
+- Self-echo guard: `bot_id === selfBotId` → drop. Peer-bot @mentions are processed. With `WATCH_USER_IDS`, any bot that can post in an allowed channel and mentions a watched user can drive `claude -p` — the prompt-injection scope widens to every integration in those channels.

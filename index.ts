@@ -78,6 +78,8 @@ interface Config {
   botToken: string
   appToken: string
   allowedChannels: Set<string>
+  /** Slack user IDs whose @mention inside a *bot-posted* message triggers claude -p. */
+  watchUserIds: Set<string>
 }
 
 function loadEnv(): Config {
@@ -146,7 +148,14 @@ function loadEnv(): Config {
     )
   }
 
-  return { botToken, appToken, allowedChannels }
+  const watchUserIds = new Set(
+    envFirst('WATCH_USER_IDS')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  )
+
+  return { botToken, appToken, allowedChannels, watchUserIds }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,12 +464,116 @@ interface Runtime {
   botUserId: string
 }
 
-async function handleMention(rt: Runtime, ev: Record<string, unknown>): Promise<void> {
+// ---------------------------------------------------------------------------
+// Bot-message watch: bot posts that @mention a watched user
+// ---------------------------------------------------------------------------
+
+type Trigger = 'app_mention' | 'watched_bot'
+
+// Dedupe across event types. A bot message that @mentions both the bridge
+// bot and a watched user arrives as `app_mention` AND `message` — process it
+// once. Socket Mode retries are covered by the same set.
+const seenMessages = new Set<string>()
+const SEEN_CAP = 2000
+function markSeen(channel: string, ts: string): boolean {
+  const k = `${channel}:${ts}`
+  if (seenMessages.has(k)) return false
+  seenMessages.add(k)
+  if (seenMessages.size > SEEN_CAP) {
+    // Set iterates in insertion order — drop the oldest.
+    const oldest = seenMessages.values().next().value
+    if (oldest !== undefined) seenMessages.delete(oldest)
+  }
+  return true
+}
+
+/**
+ * Bot messages often carry their payload in legacy `attachments` or Block Kit
+ * `blocks` with a short (or empty) `text`. Flatten all of it so both the
+ * mention check and the prompt see the full content.
+ */
+function collectBotText(ev: Record<string, unknown>): string {
+  const parts: string[] = []
+  const push = (v: unknown): void => {
+    if (typeof v === 'string' && v.trim() && !parts.includes(v)) parts.push(v)
+  }
+  push(ev['text'])
+  for (const a of (ev['attachments'] as Record<string, unknown>[] | undefined) ?? []) {
+    push(a['pretext'])
+    push(a['title'])
+    push(a['text'])
+    for (const f of (a['fields'] as Record<string, unknown>[] | undefined) ?? []) {
+      if (typeof f['title'] === 'string' && typeof f['value'] === 'string') {
+        push(`${f['title']}: ${f['value']}`)
+      }
+    }
+    if (!a['text'] && !a['pretext']) push(a['fallback'])
+  }
+  const walkBlocks = (blocks: unknown): void => {
+    if (!Array.isArray(blocks)) return
+    for (const b of blocks as Record<string, unknown>[]) {
+      const t = b['text'] as Record<string, unknown> | undefined
+      if (t && typeof t['text'] === 'string') push(t['text'])
+      for (const f of (b['fields'] as Record<string, unknown>[] | undefined) ?? []) {
+        push(f['text'])
+      }
+      // rich_text → rich_text_section → elements[{type:'text'|'user'|'link',...}]
+      if (b['type'] === 'rich_text') {
+        const flat: string[] = []
+        const walkRich = (els: unknown): void => {
+          if (!Array.isArray(els)) return
+          for (const e of els as Record<string, unknown>[]) {
+            if (e['type'] === 'text') flat.push(e['text'] as string)
+            else if (e['type'] === 'user') flat.push(`<@${e['user_id'] as string}>`)
+            else if (e['type'] === 'link') flat.push(e['url'] as string)
+            walkRich(e['elements'])
+          }
+        }
+        walkRich(b['elements'])
+        push(flat.join(''))
+      }
+      if (b['type'] === 'context') walkBlocks(b['elements'])
+    }
+  }
+  walkBlocks(ev['blocks'])
+  for (const a of (ev['attachments'] as Record<string, unknown>[] | undefined) ?? []) {
+    walkBlocks(a['blocks'])
+  }
+  return parts.join('\n')
+}
+
+/**
+ * `message` event filter. Returns the flattened text when the event is a
+ * fresh bot post (not ours) that @mentions one of `WATCH_USER_IDS`.
+ */
+function matchWatchedBotMessage(rt: Runtime, ev: Record<string, unknown>): string | null {
+  if (rt.cfg.watchUserIds.size === 0) return null
+  // Edits/deletes/joins etc. come with other subtypes — only fresh posts.
+  const subtype = ev['subtype'] as string | undefined
+  if (subtype !== undefined && subtype !== 'bot_message' && subtype !== 'thread_broadcast') {
+    return null
+  }
+  const botId = ev['bot_id'] as string | undefined
+  if (!botId || botId === rt.selfBotId) return null
+  const text = collectBotText(ev)
+  for (const uid of rt.cfg.watchUserIds) {
+    if (text.includes(`<@${uid}>`) || text.includes(`<@${uid}|`)) return text
+  }
+  return null
+}
+
+async function handleMention(
+  rt: Runtime,
+  ev: Record<string, unknown>,
+  trigger: Trigger = 'app_mention',
+  textOverride?: string,
+): Promise<void> {
   const channel = ev['channel'] as string
   const user = ev['user'] as string | undefined
+  const botId = ev['bot_id'] as string | undefined
   const ts = ev['ts'] as string
   const threadTs = (ev['thread_ts'] as string | undefined) ?? ts
-  const rawText = (ev['text'] as string | undefined) ?? ''
+  const rawText = textOverride ?? (ev['text'] as string | undefined) ?? ''
 
   if (!rt.cfg.allowedChannels.has(channel)) {
     console.error(
@@ -475,6 +588,14 @@ async function handleMention(rt: Runtime, ev: Record<string, unknown>): Promise<
   if (ev['bot_id'] && ev['bot_id'] === rt.selfBotId) {
     return
   }
+
+  if (!markSeen(channel, ts)) {
+    console.error(`[bridge] drop (duplicate): channel=${channel} ts=${ts} trigger=${trigger}`)
+    return
+  }
+  console.error(
+    `[bridge] accept trigger=${trigger} channel=${channel} ts=${ts} user=${user ?? '?'} bot_id=${botId ?? '-'}`,
+  )
 
   // Normalize Slack's inline link/mention encoding down to plain text so
   // downstream regex / skills see clean URLs. Slack wraps URLs the user
@@ -522,6 +643,8 @@ async function handleMention(rt: Runtime, ev: Record<string, unknown>): Promise<
     `  <thread_ts>${threadTs}</thread_ts>`,
     `  <message_ts>${ts}</message_ts>`,
     `  <user_id>${user ?? 'unknown'}</user_id>`,
+    ...(botId ? [`  <bot_id>${botId}</bot_id>`] : []),
+    `  <trigger>${trigger}</trigger>`,
     '</slack_context>',
     '',
     '<user_message>',
@@ -532,6 +655,15 @@ async function handleMention(rt: Runtime, ev: Record<string, unknown>): Promise<
     'final response text will be posted back into the thread above. You do',
     'not have direct Slack API access — the bridge handles posting. If a',
     'skill requires Slack channel/thread info, read it from <slack_context>.',
+    ...(trigger === 'watched_bot'
+      ? [
+          '',
+          'This message was posted by a bot (or by a person through a bot such',
+          'as Claude) and mentions the bridge owner — nobody @mentioned you',
+          'directly. Handle the request/alert in <user_message> on the',
+          "owner's behalf; if there is nothing actionable, reply briefly saying so.",
+        ]
+      : []),
   ].join('\n')
 
   if (Array.isArray(ev['files']) && (ev['files'] as unknown[]).length > 0) {
@@ -647,6 +779,9 @@ async function main(): Promise<void> {
   console.error(
     `[bridge] allowed channels: ${[...cfg.allowedChannels].join(', ') || '(none)'}`,
   )
+  console.error(
+    `[bridge] watched users (bot-post @mentions): ${[...cfg.watchUserIds].join(', ') || '(off)'}`,
+  )
   console.error(`[bridge] claude -p cwd: ${CLAUDE_CWD}`)
   console.error(`[bridge] state dir: ${STATE_DIR}`)
   console.error(`[bridge] sessions loaded: ${sessions.size}`)
@@ -665,6 +800,32 @@ async function main(): Promise<void> {
         ((event as Record<string, unknown>)['thread_ts'] as string | undefined) ?? ts
       console.error(
         '[bridge] handleMention threw:',
+        err instanceof Error ? err.stack ?? err.message : err,
+      )
+      void postChunks(
+        web,
+        channel,
+        threadTs,
+        `⚠️ internal error: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
+  })
+
+  // Bot posts that @mention a watched user (WATCH_USER_IDS). Requires the
+  // `message.channels` / `message.groups` event subscriptions and the
+  // `channels:history` / `groups:history` scopes.
+  socket.on('message', async ({ event, ack }) => {
+    await ack()
+    if (!event) return
+    const ev = event as Record<string, unknown>
+    const text = matchWatchedBotMessage(rt, ev)
+    if (text === null) return
+    handleMention(rt, ev, 'watched_bot', text).catch((err) => {
+      const channel = ev['channel'] as string
+      const ts = ev['ts'] as string
+      const threadTs = (ev['thread_ts'] as string | undefined) ?? ts
+      console.error(
+        '[bridge] handleMention(watched_bot) threw:',
         err instanceof Error ? err.stack ?? err.message : err,
       )
       void postChunks(
