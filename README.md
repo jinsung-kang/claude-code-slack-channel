@@ -172,8 +172,10 @@ Lid close / lid open is handled automatically by the `@slack/socket-mode` librar
 | `SLACK_APP_TOKEN` | — (required, in `.env`) | `xapp-…` app-level token for Socket Mode |
 | `ALLOWED_CHANNELS` | — (required, in `.env` or env) | Comma-separated list of channel IDs the bot will respond in |
 | `WATCH_USER_IDS` | — (off) | Comma-separated Slack user IDs (`U…`). A **bot-posted** message in an allowed channel that @mentions one of them (e.g. an alert bot, or a teammate asking through Claude in Slack) is handed to `claude -p` and answered in its thread — no @mention of this bot needed. Needs the extra scopes/events above. |
-| `STICKY_THREADS` | off | `1` → once the bot has answered in a thread, human replies there are handled without re-mentioning it. Replies that @mention someone else are left alone; bots must always mention. Needs the same scopes/events as `WATCH_USER_IDS`. |
+| `WATCH_RULES` | `bots=bot` | Per-author handling of `WATCH_USER_IDS` mentions. Comma-separated `author[@channel]=mode`; author = user ID, `bots` (bot/app posts) or `*`; mode = `send` (claude replies as you via the claude.ai Slack connector — "Sent using @Claude"), `draft` (saves a Slack draft for you to send), `bot` (bridge replies as the bot), `ignore`. Most specific rule wins; no match = ignore. Example: `U0A455RGC5V@C024CF6TCLV=send,bots=bot,*=ignore`. send/draft need the Slack connector connected in `claude mcp list`. |
+| `STICKY_THREADS` | off | `1` → once the bot has answered in a thread, human replies there are handled without re-mentioning it. Threads the bridge answered *as you* (`send`/`draft` rules) are excluded. Replies that @mention someone else are left alone; bots must always mention. Needs the same scopes/events as `WATCH_USER_IDS`. |
 | `SNIPPET_MIN_LINES` | off | e.g. `20` → fenced code blocks with a known language tag and at least this many lines are posted as syntax-highlighted Slack snippets in the thread. Needs `files:write`; falls back to inline on upload failure. |
+| `SESSION_CONTEXT_DAYS` | off | e.g. `2` → before answering a watched mention, claude -p searches your Claude Code sessions from the last N days (`scripts/search-sessions.ts`, conversation text only, no tool output) and uses related work as context. It is told never to paste data rows, personal data or secrets into Slack — an instruction, not a guarantee; consider `draft` mode. |
 | `SLACK_DISPLAY_NAME` | — (bot profile name) | Sender name passed as `username` on every text post. Useful when Slack keeps showing a bot's old name after a rename. Needs `chat:write.customize`. Snippet uploads still show the bot profile name. |
 | `CLAUDE_CWD` | `process.cwd()` at boot | Working directory for spawned `claude -p`. Also the base for `STATE_DIR`. |
 | `SLACK_STATE_DIR` | `<CLAUDE_CWD>/.claude/channels/slack` | Override the state directory |
@@ -188,7 +190,8 @@ Env vars override `.env` file entries.
 ```
 <CLAUDE_CWD>/.claude/channels/slack/
 ├── .env            # tokens + allowlist  (chmod 0600)
-└── sessions.json   # { "<channel>:<thread_ts>": "<claude_session_id>", ... }  (chmod 0600)
+├── sessions.json   # { "<channel>:<thread_ts>": "<claude_session_id>", ... }  (chmod 0600)
+└── bot-threads.json # threads last answered as the bot (sticky candidates)  (chmod 0600)
 ```
 
 Per-repo state — different working directories get independent Slack configs and session maps. No global `~/.claude/channels/slack/` is created or read by default.

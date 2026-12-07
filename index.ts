@@ -49,8 +49,19 @@ const STATE_DIR =
   process.env['SLACK_STATE_DIR'] ?? join(CLAUDE_CWD, '.claude', 'channels', 'slack')
 const ENV_FILE = join(STATE_DIR, '.env')
 const SESSIONS_FILE = join(STATE_DIR, 'sessions.json')
+// Threads where the bridge last answered *as the bot* — the only threads
+// STICKY_THREADS may follow up in. Threads answered as the owner (send/draft)
+// are left out so a colleague's reply there never gets a bot answer.
+const BOT_THREADS_FILE = join(STATE_DIR, 'bot-threads.json')
 
 const CLAUDE_BIN = process.env['CLAUDE_BIN'] ?? 'claude'
+
+// Session-context helper run by claude -p (SESSION_CONTEXT_DAYS). Absolute so
+// it works from CLAUDE_CWD. The bridge's own claude -p sessions live under the
+// project dir Claude Code derives from CLAUDE_CWD — exclude them so a search
+// doesn't just find the Slack threads it is answering.
+const SEARCH_SESSIONS_SCRIPT = new URL('./scripts/search-sessions.ts', import.meta.url).pathname
+process.env['EXCLUDE_PROJECT_DIRS'] = CLAUDE_CWD.replace(/[^A-Za-z0-9]/g, '-')
 const CLAUDE_TIMEOUT_MS = Math.max(
   1_000,
   Number(process.env['CLAUDE_TIMEOUT_MS']) || 10 * 60 * 1000,
@@ -74,16 +85,84 @@ const SLACK_TEXT_LIMIT = 3500 // leave some headroom below Slack's 4000-char cap
 // .env loader — same format as the prior MCP server for drop-in compatibility
 // ---------------------------------------------------------------------------
 
+/**
+ * How a watched mention is answered.
+ *   send   — claude -p posts the reply itself, as the owner, via the Slack MCP
+ *            connector (shows "Sent using @Claude").
+ *   draft  — same, but only creates a Slack draft in the thread for the owner
+ *            to review and send.
+ *   bot    — the bridge posts claude's answer as the bot.
+ *   ignore — do nothing.
+ */
+type ReplyMode = 'send' | 'draft' | 'bot' | 'ignore'
+const REPLY_MODES: readonly ReplyMode[] = ['send', 'draft', 'bot', 'ignore']
+
+interface WatchRule {
+  /** A Slack user ID, `bots` (any bot/app-posted message) or `*` (anyone). */
+  author: string
+  /** Optional channel ID the rule is limited to. */
+  channel?: string
+  mode: ReplyMode
+}
+
+/**
+ * WATCH_RULES="U0A455RGC5V@C024CF6TCLV=send, bots=bot, *=ignore"
+ * Each entry is `author[@channel]=mode`. Unset → `bots=bot` (bot/app posts
+ * answered by the bot — the original WATCH_USER_IDS behaviour).
+ */
+function parseWatchRules(raw: string): WatchRule[] {
+  if (!raw.trim()) return [{ author: 'bots', mode: 'bot' }]
+  const rules: WatchRule[] = []
+  for (const entry of raw.split(',').map((e) => e.trim()).filter(Boolean)) {
+    const m = /^([A-Z0-9]+|bots|\*)(?:@([A-Z0-9]+))?=([a-z]+)$/.exec(entry)
+    if (!m || !REPLY_MODES.includes(m[3] as ReplyMode)) {
+      console.error(
+        `[bridge] WATCH_RULES: bad entry "${entry}" — expected author[@channel]=${REPLY_MODES.join('|')}`,
+      )
+      process.exit(1)
+    }
+    rules.push({ author: m[1]!, ...(m[2] ? { channel: m[2] } : {}), mode: m[3] as ReplyMode })
+  }
+  return rules
+}
+
+/**
+ * Most specific rule wins: author+channel > author > bots+channel > bots >
+ * *+channel > *. No match → ignore.
+ */
+function resolveReplyMode(
+  rules: WatchRule[],
+  author: string | undefined,
+  isBotOrApp: boolean,
+  channel: string,
+): ReplyMode {
+  const keys: string[] = []
+  if (author) keys.push(author)
+  if (isBotOrApp) keys.push('bots')
+  keys.push('*')
+  for (const key of keys) {
+    const scoped = rules.find((r) => r.author === key && r.channel === channel)
+    if (scoped) return scoped.mode
+    const global = rules.find((r) => r.author === key && r.channel === undefined)
+    if (global) return global.mode
+  }
+  return 'ignore'
+}
+
 interface Config {
   botToken: string
   appToken: string
   allowedChannels: Set<string>
   /** Slack user IDs whose @mention inside a *bot-posted* message triggers claude -p. */
   watchUserIds: Set<string>
+  /** Who may trigger a watched mention, and how it is answered. See parseWatchRules. */
+  watchRules: WatchRule[]
   /** Human replies in a thread the bridge already answered trigger claude -p without a re-mention. */
   stickyThreads: boolean
   /** Fenced code blocks with at least this many lines are uploaded as Slack snippets. 0 = off. */
   snippetMinLines: number
+  /** Watched mentions: let claude -p search the owner's sessions of the last N days. 0 = off. */
+  sessionContextDays: number
   /** Per-message sender name override (needs `chat:write.customize`). Empty = bot's profile name. */
   displayName: string
 }
@@ -161,21 +240,26 @@ function loadEnv(): Config {
       .filter((s) => s.length > 0),
   )
 
+  const watchRules = parseWatchRules(envFirst('WATCH_RULES'))
   const stickyThreads = /^(1|true|yes|on)$/i.test(envFirst('STICKY_THREADS'))
   const snippetRaw = Number(envFirst('SNIPPET_MIN_LINES'))
   const snippetMinLines =
     Number.isInteger(snippetRaw) && snippetRaw > 0 && snippetRaw <= 1000 ? snippetRaw : 0
 
   const displayName = envFirst('SLACK_DISPLAY_NAME').trim()
+  const ctxRaw = Number(envFirst('SESSION_CONTEXT_DAYS'))
+  const sessionContextDays = Number.isFinite(ctxRaw) && ctxRaw > 0 ? Math.min(ctxRaw, 30) : 0
 
   return {
     botToken,
     appToken,
     allowedChannels,
     watchUserIds,
+    watchRules,
     stickyThreads,
     snippetMinLines,
     displayName,
+    sessionContextDays,
   }
 }
 
@@ -212,7 +296,7 @@ function loadSessions(): SessionMap {
  * rather than dropping data on ambiguity).
  *
  * `maxAgeMs === 0` is treated as "disabled" — no pruning at all. */
-function pruneOldSessions(map: SessionMap, maxAgeMs: number): number {
+function pruneOldSessions(map: { keys(): Iterable<string>; delete(k: string): boolean }, maxAgeMs: number): number {
   if (maxAgeMs <= 0) return 0
   const cutoffSec = (Date.now() - maxAgeMs) / 1000
   let removed = 0
@@ -242,6 +326,35 @@ function saveSessions(map: SessionMap): Promise<void> {
   }).catch((err) => {
     console.error(
       '[bridge] sessions.json save failed:',
+      err instanceof Error ? err.message : err,
+    )
+  })
+  return saveChain
+}
+
+function loadBotThreads(): Set<string> {
+  if (!existsSync(BOT_THREADS_FILE)) return new Set()
+  try {
+    const parsed = JSON.parse(readFileSync(BOT_THREADS_FILE, 'utf-8')) as unknown
+    return new Set(Array.isArray(parsed) ? parsed.filter((k) => typeof k === 'string') : [])
+  } catch (err) {
+    console.error(
+      '[bridge] bot-threads.json unreadable — starting empty:',
+      err instanceof Error ? err.message : err,
+    )
+    return new Set()
+  }
+}
+
+// Same chain as saveSessions, so the two files' writes never interleave.
+function saveBotThreads(set: Set<string>): Promise<void> {
+  saveChain = saveChain.then(() => {
+    const tmp = `${BOT_THREADS_FILE}.tmp.${process.pid}`
+    writeFileSync(tmp, JSON.stringify([...set], null, 2), { mode: 0o600 })
+    renameSync(tmp, BOT_THREADS_FILE)
+  }).catch((err) => {
+    console.error(
+      '[bridge] bot-threads.json save failed:',
       err instanceof Error ? err.message : err,
     )
   })
@@ -443,7 +556,7 @@ async function postChunks(
     try {
       await web.chat.postMessage({
         channel,
-        thread_ts: threadTs,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
         text: piece,
         ...(postUsername ? { username: postUsername } : {}),
         unfurl_links: false,
@@ -568,6 +681,7 @@ interface Runtime {
   web: WebClient
   cfg: Config
   sessions: SessionMap
+  botThreads: Set<string>
   selfBotId: string
   botUserId: string
 }
@@ -576,12 +690,7 @@ interface Runtime {
 // Bot-message watch: bot posts that @mention a watched user
 // ---------------------------------------------------------------------------
 
-type Trigger = 'app_mention' | 'watched_bot' | 'sticky_thread'
-
-// Threads the bridge has engaged this process lifetime (in addition to the
-// persisted `sessions` map, which is only written after claude -p finishes).
-// Lets a follow-up typed while the first run is still going count as sticky.
-const engagedThreads = new Set<string>()
+type Trigger = 'app_mention' | 'watched_mention' | 'sticky_thread'
 
 // Per-thread serialization: two runs on the same thread would both
 // `--resume` the same session and fork it. Chain them instead; different
@@ -600,7 +709,8 @@ function runInThreadQueue(key: string, fn: () => Promise<void>): Promise<void> {
 
 /**
  * `message` event filter for STICKY_THREADS: a human reply (no bot_id) inside
- * a thread the bridge already answered, that neither @mentions the bridge
+ * a thread the bridge last answered as the bot (`botThreads` — never a thread
+ * it answered as the owner via send/draft), that neither @mentions the bridge
  * (app_mention covers that) nor addresses some other user instead.
  */
 function matchStickyThreadMessage(rt: Runtime, ev: Record<string, unknown>): boolean {
@@ -608,6 +718,9 @@ function matchStickyThreadMessage(rt: Runtime, ev: Record<string, unknown>): boo
   const subtype = ev['subtype'] as string | undefined
   if (subtype !== undefined && subtype !== 'thread_broadcast') return false
   if (ev['bot_id']) return false // bots must always @mention
+  // App-posted messages (e.g. replies the bridge sent *as the owner* through
+  // the Slack MCP connector) must not re-trigger the thread — that would loop.
+  if (ev['app_id']) return false
   const user = ev['user'] as string | undefined
   if (!user || user === rt.botUserId) return false
   const channel = ev['channel'] as string
@@ -615,7 +728,7 @@ function matchStickyThreadMessage(rt: Runtime, ev: Record<string, unknown>): boo
   const threadTs = ev['thread_ts'] as string | undefined
   if (!threadTs || threadTs === ts) return false // top-level post, not a reply
   const key = threadKey(channel, threadTs)
-  if (!rt.sessions.has(key) && !engagedThreads.has(key)) return false
+  if (!rt.botThreads.has(key)) return false
   const text = (ev['text'] as string | undefined) ?? ''
   if (text.includes(`<@${rt.botUserId}>`)) return false // app_mention handles it
   // `<@U_colleague> 이거 봐줘` is addressed to someone else — stay out.
@@ -696,13 +809,19 @@ function collectBotText(ev: Record<string, unknown>): string {
 }
 
 /**
- * `message` event filter. Returns the flattened text when the event is a
- * fresh bot- or app-posted message (not ours) that @mentions one of
- * `WATCH_USER_IDS`. "App-posted" covers a person posting through an app on
- * their own token (e.g. the Claude connector): such messages carry `app_id`
- * and the human's `user`, but no `bot_id`.
+ * `message` event filter for WATCH_USER_IDS. When a fresh message (not ours,
+ * not written by a watched user themself) @mentions one of `WATCH_USER_IDS`,
+ * resolve the reply mode from WATCH_RULES by its author. Returns the
+ * flattened text + mode, or null when it does not apply / resolves to ignore.
+ *
+ * "bots" covers `bot_id` posts and `app_id` posts — the latter is a person
+ * posting through an app (e.g. the Claude connector): it carries the human's
+ * `user` but no `bot_id`. A rule for that human's own ID still wins.
  */
-function matchWatchedBotMessage(rt: Runtime, ev: Record<string, unknown>): string | null {
+function matchWatchedMention(
+  rt: Runtime,
+  ev: Record<string, unknown>,
+): { text: string; mode: ReplyMode } | null {
   if (rt.cfg.watchUserIds.size === 0) return null
   // Edits/deletes/joins etc. come with other subtypes — only fresh posts.
   const subtype = ev['subtype'] as string | undefined
@@ -711,14 +830,32 @@ function matchWatchedBotMessage(rt: Runtime, ev: Record<string, unknown>): strin
   }
   const botId = ev['bot_id'] as string | undefined
   const appId = ev['app_id'] as string | undefined
-  if (!botId && !appId) return null // plain human post
+  const author = ev['user'] as string | undefined
   if (botId && botId === rt.selfBotId) return null // our own reply
-  if (ev['user'] && ev['user'] === rt.botUserId) return null // ours, no bot_id
+  if (author && author === rt.botUserId) return null // ours, no bot_id
+  // A watched user's own message (incl. replies the bridge sent as them in
+  // send mode) is never a request to them — also the loop breaker.
+  if (author && rt.cfg.watchUserIds.has(author)) return null
   const text = collectBotText(ev)
+  let mentioned = false
   for (const uid of rt.cfg.watchUserIds) {
-    if (text.includes(`<@${uid}>`) || text.includes(`<@${uid}|`)) return text
+    if (text.includes(`<@${uid}>`) || text.includes(`<@${uid}|`)) mentioned = true
   }
-  return null
+  if (!mentioned) return null
+  const mode = resolveReplyMode(
+    rt.cfg.watchRules,
+    author,
+    Boolean(botId || appId),
+    ev['channel'] as string,
+  )
+  return mode === 'ignore' ? null : { text, mode }
+}
+
+/** Best-effort DM from the bot to the owner (first WATCH_USER_IDS entry). */
+async function notifyOwner(rt: Runtime, text: string): Promise<void> {
+  const owner = [...rt.cfg.watchUserIds][0]
+  if (!owner) return
+  await postChunks(rt.web, owner, '', text)
 }
 
 async function handleMention(
@@ -726,6 +863,7 @@ async function handleMention(
   ev: Record<string, unknown>,
   trigger: Trigger = 'app_mention',
   textOverride?: string,
+  replyMode: ReplyMode = 'bot',
 ): Promise<void> {
   const channel = ev['channel'] as string
   const user = ev['user'] as string | undefined
@@ -753,7 +891,7 @@ async function handleMention(
     return
   }
   console.error(
-    `[bridge] accept trigger=${trigger} channel=${channel} ts=${ts} user=${user ?? '?'} bot_id=${botId ?? '-'}`,
+    `[bridge] accept trigger=${trigger} mode=${replyMode} channel=${channel} ts=${ts} user=${user ?? '?'} bot_id=${botId ?? '-'}`,
   )
 
   // Normalize Slack's inline link/mention encoding down to plain text so
@@ -796,6 +934,65 @@ async function handleMention(
   // what it acts on. Keeping it as structured tags instead of free-form
   // prose avoids ambiguity when the user's text itself contains phrases
   // like "channel" or "thread".
+  const asUser =
+    trigger === 'watched_mention' && (replyMode === 'send' || replyMode === 'draft')
+  const owner = [...rt.cfg.watchUserIds][0] ?? 'unknown'
+  const tool =
+    replyMode === 'draft'
+      ? 'mcp__claude_ai_Slack__slack_send_message_draft'
+      : 'mcp__claude_ai_Slack__slack_send_message'
+  const doneWord = replyMode === 'draft' ? 'DRAFTED' : 'SENT'
+  const bridgeNote = asUser
+    ? [
+        `Note: you are running via a Slack bridge on behalf of the Slack user <@${owner}>,`,
+        'who is mentioned in <user_message>. Reply AS that person:',
+        '- Write in first person in their voice, in the language of the message,',
+        '  concise and natural for a work chat. No meta commentary about the bridge.',
+        replyMode === 'draft'
+          ? `- Save the reply as a Slack DRAFT (not sent) with the ${tool} tool,`
+          : `- Post the reply yourself with the ${tool} tool,`,
+        `  channel_id="${channel}", thread_ts="${threadTs}". Do it exactly once.`,
+        ...(user && user !== owner
+          ? [`  Start the reply with a mention of the sender, exactly "<@${user}> ".`]
+          : []),
+        `  Never post anywhere else, never send DMs, never @mention <@${owner}>.`,
+        '- If you cannot answer responsibly (it needs a decision, a commitment, or',
+        '  information only the owner has, or you are unsure), do NOT post. Finish',
+        '  with a line starting "SKIPPED:" and the reason instead.',
+        `- Afterwards, finish with the single line "${doneWord}".`,
+        'Your final response text is NOT posted to Slack; it only goes to the owner.',
+      ]
+    : [
+        'Note: you are running via a Slack bridge. Anything you emit as your',
+        'final response text will be posted back into the thread above. You do',
+        'not have direct Slack API access — the bridge handles posting. If a',
+        'skill requires Slack channel/thread info, read it from <slack_context>.',
+        ...(trigger === 'watched_mention'
+          ? [
+              '',
+              'This message mentions the bridge owner — nobody @mentioned you',
+              'directly. Handle the request/alert in <user_message> on the',
+              "owner's behalf; if there is nothing actionable, reply briefly saying so.",
+            ]
+          : []),
+      ]
+
+  const contextNote =
+    trigger === 'watched_mention' && rt.cfg.sessionContextDays > 0
+      ? [
+          '',
+          "Context: before answering, check the owner's recent Claude Code work for",
+          'anything related by running (Bash):',
+          `  bun ${SEARCH_SESSIONS_SCRIPT} --days ${rt.cfg.sessionContextDays} <keyword> [keyword...]`,
+          'with 2-4 distinctive keywords from the message (ticket IDs like SSC-1234,',
+          'repo/service/feature names, Korean and English terms). Any keyword matches.',
+          'Use what you find only to inform the answer (status, decisions, progress).',
+          'NEVER carry into Slack: query results or row data, customer/personal data,',
+          'tokens, secrets, credentials, or raw file/command output. If nothing',
+          'relevant turns up, answer normally without mentioning the search.',
+        ]
+      : []
+
   const prompt = [
     '<slack_context>',
     `  <channel_id>${channel}</channel_id>`,
@@ -811,22 +1008,11 @@ async function handleMention(
     userText,
     '</user_message>',
     '',
-    'Note: you are running via a Slack bridge. Anything you emit as your',
-    'final response text will be posted back into the thread above. You do',
-    'not have direct Slack API access — the bridge handles posting. If a',
-    'skill requires Slack channel/thread info, read it from <slack_context>.',
-    ...(trigger === 'watched_bot'
-      ? [
-          '',
-          'This message was posted by a bot or app (or by a person through an',
-          'app such as Claude) and mentions the bridge owner — nobody @mentioned you',
-          'directly. Handle the request/alert in <user_message> on the',
-          "owner's behalf; if there is nothing actionable, reply briefly saying so.",
-        ]
-      : []),
+    ...bridgeNote,
+    ...contextNote,
   ].join('\n')
 
-  if (Array.isArray(ev['files']) && (ev['files'] as unknown[]).length > 0) {
+  if (!asUser && Array.isArray(ev['files']) && (ev['files'] as unknown[]).length > 0) {
     await postChunks(
       rt.web,
       channel,
@@ -836,20 +1022,47 @@ async function handleMention(
   }
 
   const key = threadKey(channel, threadTs)
-  engagedThreads.add(key)
+  // Marked at engage time (not after claude -p finishes) so a follow-up typed
+  // while the first run is still going already counts as sticky. Once the
+  // bridge speaks as the owner in a thread, the bot stops following it.
+  const wasBotThread = rt.botThreads.has(key)
+  if (asUser) rt.botThreads.delete(key)
+  else rt.botThreads.add(key)
+  if (wasBotThread !== rt.botThreads.has(key)) void saveBotThreads(rt.botThreads)
   // Immediate ack: tells the user the bridge received the mention and is
   // working on it — before waiting on any earlier run in the same thread.
-  void addReaction(rt.web, channel, ts, 'eyes')
+  // In REPLY_AS_USER mode the bot stays invisible in the channel: no
+  // reactions, no bot posts — only the owner's own (connector) reply.
+  if (!asUser) void addReaction(rt.web, channel, ts, 'eyes')
   await runInThreadQueue(key, () =>
-    runAndReply(rt, { channel, ts, threadTs, key, prompt, userText }),
+    runAndReply(rt, {
+      channel,
+      ts,
+      threadTs,
+      key,
+      prompt,
+      userText,
+      asUser,
+      doneWord,
+    }),
   )
 }
 
 async function runAndReply(
   rt: Runtime,
-  a: { channel: string; ts: string; threadTs: string; key: string; prompt: string; userText: string },
+  a: {
+    channel: string
+    ts: string
+    threadTs: string
+    key: string
+    prompt: string
+    userText: string
+    asUser: boolean
+    doneWord: string
+  },
 ): Promise<void> {
-  const { channel, ts, threadTs, key, prompt, userText } = a
+  const { channel, ts, threadTs, key, prompt, userText, asUser, doneWord } = a
+  const link = `https://slack.com/archives/${channel}/p${ts.replace('.', '')}`
   // Read the session *after* the queue wait so a follow-up resumes the
   // session the previous run just saved.
   const prior = rt.sessions.get(key)
@@ -867,12 +1080,14 @@ async function runAndReply(
     )
     rt.sessions.delete(key)
     void saveSessions(rt.sessions)
-    await postChunks(
-      rt.web,
-      channel,
-      threadTs,
-      '_(previous session is gone — starting a new conversation)_',
-    )
+    if (!asUser) {
+      await postChunks(
+        rt.web,
+        channel,
+        threadTs,
+        '_(previous session is gone — starting a new conversation)_',
+      )
+    }
     outcome = await runClaude(prompt, undefined)
   }
 
@@ -886,8 +1101,12 @@ async function runAndReply(
     const body = `⚠️ \`claude -p\` failed: ${outcome.error}${
       diag ? `\n\`\`\`\n${diag}\n\`\`\`` : ''
     }`
-    await postChunks(rt.web, channel, threadTs, body)
-    void addReaction(rt.web, channel, ts, 'warning')
+    if (asUser) {
+      await notifyOwner(rt, `${body}\n(for ${link})`)
+    } else {
+      await postChunks(rt.web, channel, threadTs, body)
+      void addReaction(rt.web, channel, ts, 'warning')
+    }
     return
   }
 
@@ -895,6 +1114,20 @@ async function runAndReply(
   void saveSessions(rt.sessions)
 
   const body = outcome.result.trim()
+  if (asUser) {
+    // claude -p posted (or deliberately didn't) via the Slack MCP connector.
+    const lastLine = body.split('\n').pop()?.trim() ?? ''
+    if (lastLine !== doneWord) {
+      await notifyOwner(
+        rt,
+        `ℹ️ 자동 답장을 보내지 않았습니다 — ${link}\n${body || '_(empty response)_'}`,
+      )
+    }
+    console.error(
+      `[bridge] claude -p ok (as user, ${lastLine === doneWord ? doneWord.toLowerCase() : 'not posted'}) channel=${channel} thread=${threadTs} session=${outcome.sessionId}`,
+    )
+    return
+  }
   await postReply(rt, channel, threadTs, body.length > 0 ? body : '_(empty response)_')
   void addReaction(rt.web, channel, ts, 'white_check_mark')
   console.error(
@@ -921,6 +1154,7 @@ async function main(): Promise<void> {
 
   const cfg = loadEnv()
   const sessions = loadSessions()
+  const botThreads = loadBotThreads()
 
   // Boot-time housekeeping: drop session mappings older than
   // `SESSION_MAX_AGE_MS`. Only persist to disk if anything actually changed,
@@ -933,6 +1167,7 @@ async function main(): Promise<void> {
     )
     void saveSessions(sessions)
   }
+  if (pruneOldSessions(botThreads, SESSION_MAX_AGE_MS) > 0) void saveBotThreads(botThreads)
 
   postUsername = cfg.displayName || undefined
   const web = new WebClient(cfg.botToken)
@@ -954,16 +1189,19 @@ async function main(): Promise<void> {
     `[bridge] allowed channels: ${[...cfg.allowedChannels].join(', ') || '(none)'}`,
   )
   console.error(
-    `[bridge] watched users (bot-post @mentions): ${[...cfg.watchUserIds].join(', ') || '(off)'}`,
+    `[bridge] watched users: ${[...cfg.watchUserIds].join(', ') || '(off)'}`
+      + ` | rules: ${cfg.watchRules
+        .map((r) => `${r.author}${r.channel ? '@' + r.channel : ''}=${r.mode}`)
+        .join(', ')}`,
   )
   console.error(
-    `[bridge] sticky threads: ${cfg.stickyThreads ? 'on' : 'off'}, snippet min lines: ${cfg.snippetMinLines || 'off'}, display name: ${cfg.displayName || '(bot profile)'}`,
+    `[bridge] sticky threads: ${cfg.stickyThreads ? 'on' : 'off'}, snippet min lines: ${cfg.snippetMinLines || 'off'}, display name: ${cfg.displayName || '(bot profile)'}, session context: ${cfg.sessionContextDays ? cfg.sessionContextDays + 'd' : 'off'}`,
   )
   console.error(`[bridge] claude -p cwd: ${CLAUDE_CWD}`)
   console.error(`[bridge] state dir: ${STATE_DIR}`)
   console.error(`[bridge] sessions loaded: ${sessions.size}`)
 
-  const rt: Runtime = { web, cfg, sessions, selfBotId, botUserId }
+  const rt: Runtime = { web, cfg, sessions, botThreads, selfBotId, botUserId }
 
   socket.on('app_mention', async ({ event, ack }) => {
     await ack()
@@ -997,16 +1235,18 @@ async function main(): Promise<void> {
     const ev = event as Record<string, unknown>
     let trigger: Trigger
     let text: string | undefined
-    const botText = matchWatchedBotMessage(rt, ev)
-    if (botText !== null) {
-      trigger = 'watched_bot'
-      text = botText
+    let mode: ReplyMode = 'bot'
+    const watched = matchWatchedMention(rt, ev)
+    if (watched !== null) {
+      trigger = 'watched_mention'
+      text = watched.text
+      mode = watched.mode
     } else if (matchStickyThreadMessage(rt, ev)) {
       trigger = 'sticky_thread'
     } else {
       return
     }
-    handleMention(rt, ev, trigger, text).catch((err) => {
+    handleMention(rt, ev, trigger, text, mode).catch((err) => {
       const channel = ev['channel'] as string
       const ts = ev['ts'] as string
       const threadTs = (ev['thread_ts'] as string | undefined) ?? ts

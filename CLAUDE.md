@@ -38,9 +38,11 @@ CLAUDE_BIN=claude            # path to claude CLI if not on PATH
 CLAUDE_TIMEOUT_MS=600000     # per-invocation timeout (default 10 min)
 SESSION_MAX_AGE_MS=604800000 # drop session entries older than this at boot (default 7d; 0 disables)
 CLAUDE_CWD=/abs/path         # where `claude -p` runs (default: process.cwd() at boot)
-WATCH_USER_IDS=U0123ABCD    # bot posts @mentioning these users also trigger claude -p (default: off)
-STICKY_THREADS=1             # human replies in a thread the bridge answered need no re-mention (default: off)
+WATCH_USER_IDS=U0123ABCD    # messages @mentioning these users can trigger claude -p (default: off)
+WATCH_RULES=U0AAA@C0BBB=send,bots=bot,*=ignore  # per-author reply mode for those mentions (default: bots=bot)
+STICKY_THREADS=1             # human replies in a thread the bot answered need no re-mention (default: off)
 SNIPPET_MIN_LINES=20         # tagged code blocks this long are uploaded as Slack snippets (default: off)
+SESSION_CONTEXT_DAYS=2       # watched mentions: claude -p searches your last N days of Claude Code sessions (default: off)
 SLACK_DISPLAY_NAME=진성봇     # sender name on every post (needs chat:write.customize; default: bot profile name)
 SLACK_STATE_DIR=/custom/dir  # override state directory (default: <CLAUDE_CWD>/.claude/channels/slack)
 ```
@@ -54,7 +56,8 @@ Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event su
 ```
 <CLAUDE_CWD>/.claude/channels/slack/
 ├── .env            # tokens (chmod 0o600)
-└── sessions.json   # { "<channel>:<thread_ts>": "<claude_session_id>", ... } (chmod 0o600)
+├── sessions.json   # { "<channel>:<thread_ts>": "<claude_session_id>", ... } (chmod 0o600)
+└── bot-threads.json # ["<channel>:<thread_ts>", ...] threads last answered as the bot — sticky candidates (chmod 0o600)
 ```
 
 Per-repo state means different working directories get independent Slack configs/session maps. No global `~/.claude/channels/slack/` is created or read by default.
@@ -63,8 +66,10 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 
 ## Behavior Notes
 
-- **Triggers**: `app_mention`, and (if `WATCH_USER_IDS` set) `message` events posted by a bot or app (`bot_id` or `app_id` present, not our own bot/user — app-only posts are people posting via an app such as the Claude connector) where the flattened text/attachments/blocks contain `<@WATCH_USER_ID>` — covers alert bots and people posting via Claude in Slack. Prompt gets `<trigger>watched_bot</trigger>` + `<bot_id>`. In-memory `channel:ts` dedupe so a message hitting both triggers runs once. Edits/deletes (other subtypes) ignored. DMs / human ambient messages ignored.
-- **Sticky threads** (`STICKY_THREADS=1`): a human reply (no `bot_id`) in a thread present in `sessions` or engaged this process lifetime triggers `claude -p` (`<trigger>sticky_thread</trigger>`). Skipped if it @mentions the bridge (app_mention handles it) or @mentions any other user (addressed to someone else). Bots never get sticky treatment.
+- **Watch rules** (`WATCH_RULES`, entries `author[@channel]=mode`): author is a user ID, `bots` (any `bot_id` / `app_id` post) or `*`. Most specific wins (author+channel > author > bots+channel > bots > *+channel > *), no match = ignore. Modes: `send` — claude -p replies itself *as the owner* via the Slack MCP connector tool `mcp__claude_ai_Slack__slack_send_message` (shows "Sent using @Claude"); `draft` — same with `slack_send_message_draft`; `bot` — bridge posts the answer as the bot; `ignore`. In send/draft the reply starts with `<@sender>` and the bot stays invisible in the channel (no reactions/posts); claude ends with `SENT`/`DRAFTED` or `SKIPPED: …`, anything else / failures are DM'd to the owner (first `WATCH_USER_IDS`). Loop guards: messages authored by a watched user are never watch triggers; sticky threads ignore `app_id` posts.
+- **Session context** (`SESSION_CONTEXT_DAYS=N`): for watched mentions the prompt tells claude -p to run `bun scripts/search-sessions.ts --days N <keywords>` first. The script scans `~/.claude/projects/*/*.jsonl` modified in the last N days, matching keywords (any, case-insensitive) against user prompts + assistant text only — tool calls/results, thinking and sidechains are skipped — and prints per-session snippets. The bridge's own project dir (derived from `CLAUDE_CWD`) is excluded via `EXCLUDE_PROJECT_DIRS`. The prompt forbids copying query rows, personal data, secrets or raw output into Slack (instruction only — not enforced).
+- **Triggers**: `app_mention`, and (if `WATCH_USER_IDS` set) `message` events (not our own bot/user, not authored by a watched user) whose rule mode isn't ignore and whose flattened text/attachments/blocks contain `<@WATCH_USER_ID>` — covers alert bots and people posting via Claude in Slack. Prompt gets `<trigger>watched_bot</trigger>` + `<bot_id>`. In-memory `channel:ts` dedupe so a message hitting both triggers runs once. Edits/deletes (other subtypes) ignored. DMs / human ambient messages ignored.
+- **Sticky threads** (`STICKY_THREADS=1`): a human reply (no `bot_id`) in a thread in `bot-threads.json` (the bridge last answered there *as the bot*; marked when the run starts, pruned like sessions) triggers `claude -p` (`<trigger>sticky_thread</trigger>`). Skipped if it @mentions the bridge (app_mention handles it) or @mentions any other user (addressed to someone else). Bots never get sticky treatment. Threads answered as the owner (send/draft) are removed from the set, so colleagues replying there never get a bot answer.
 - **Code snippets** (`SNIPPET_MIN_LINES=N`): fenced blocks with an allowlisted language tag and ≥ N lines are cut from the reply, replaced by `_[code: snippet-1.ts — attached below]_`, and uploaded via `files.uploadV2` (`content`, never a path) into the thread. Upload failure (e.g. missing `files:write`) → the block is posted inline instead.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log).
 - **Resume failure** (session expired / not found) → map entry cleared, invocation retried without `--resume`, user sees `_(previous session is gone — starting a new conversation)_` in the thread.
@@ -80,4 +85,5 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 - `.env` chmod 0o600 every boot; tokens never logged.
 - `spawn` uses positional args (`shell: false`) — no shell metacharacter interpretation of Slack message text.
 - `@mention` text is passed verbatim as the Claude prompt. Anyone who can mention the bot in an allowed channel can invoke `claude -p` with arbitrary prompt content (**prompt-injection scope** is the set of people allowed into the channel). Treat `ALLOWED_CHANNELS` as a trust boundary accordingly — don't add a public channel.
+- `claude -p` inherits the user's Claude Code permission mode (here `bypassPermissions`) and every claude.ai connector, incl. Slack — a prompt-injected message can make it read/send Slack as the owner. Only add trusted authors to `send` rules.
 - Self-echo guard: `bot_id === selfBotId` → drop. Peer-bot @mentions are processed. With `WATCH_USER_IDS`, any bot that can post in an allowed channel and mentions a watched user can drive `claude -p` — the prompt-injection scope widens to every integration in those channels.

@@ -10,5 +10,5 @@
     "noEmit": true,
     "types": ["bun-types", "node"]
   },
-  "include": ["index.ts"]
+  "include": ["index.ts", "scripts/**/*.ts"]
 }
