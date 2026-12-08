@@ -45,11 +45,14 @@ SNIPPET_MIN_LINES=20         # tagged code blocks this long are uploaded as Slac
 SESSION_CONTEXT_DAYS=2       # watched mentions: claude -p searches your last N days of Claude Code sessions (default: off)
 SLACK_DISPLAY_NAME=진성봇     # sender name on every post (needs chat:write.customize; default: bot profile name)
 SLACK_STATE_DIR=/custom/dir  # override state directory (default: <CLAUDE_CWD>/.claude/channels/slack)
+JIRA_DM_CHANNEL=D07K0R7200H  # owner's DM with the Jira app: assignments → analysis → approval → build (default: off)
+TASK_CWD=/abs/Projects       # cwd for Jira task runs (required with JIRA_DM_CHANNEL)
+TASK_TIMEOUT_MS=7200000      # timeout of one approved build run (default 2h)
 ```
 
 ## Slack App Scopes
 
-Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS` / `STICKY_THREADS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. For `SNIPPET_MIN_LINES`: add `files:write`. For `SLACK_DISPLAY_NAME`: add `chat:write.customize`. Socket Mode: enabled (generate an app-level token with `connections:write`).
+Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event subscriptions: `app_mention`. For `WATCH_USER_IDS` / `STICKY_THREADS`: add scopes `channels:history`, `groups:history` and events `message.channels`, `message.groups`. For `SNIPPET_MIN_LINES`: add `files:write`. For `SLACK_DISPLAY_NAME`: add `chat:write.customize`. For `JIRA_DM_CHANNEL`: user token scope `im:history`, *user* event `message.im` ("Subscribe to events on behalf of users"), App Home → Messages tab on with "allow users to send messages", then reinstall. Socket Mode: enabled (generate an app-level token with `connections:write`).
 
 ## State Layout
 
@@ -57,7 +60,8 @@ Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event su
 <CLAUDE_CWD>/.claude/channels/slack/
 ├── .env            # tokens (chmod 0o600)
 ├── sessions.json   # { "<channel>:<thread_ts>": "<claude_session_id>", ... } (chmod 0o600)
-└── bot-threads.json # ["<channel>:<thread_ts>", ...] threads last answered as the bot — sticky candidates (chmod 0o600)
+├── bot-threads.json # ["<channel>:<thread_ts>", ...] threads last answered as the bot — sticky candidates (chmod 0o600)
+└── jira-tasks.json # { "<bot-dm>:<thread_ts>": { issueKey, phase, sessionId, ... } } Jira DM tasks (chmod 0o600)
 ```
 
 Per-repo state means different working directories get independent Slack configs/session maps. No global `~/.claude/channels/slack/` is created or read by default.
@@ -70,6 +74,7 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 - **Session context** (`SESSION_CONTEXT_DAYS=N`): for watched mentions the prompt tells claude -p to run `bun scripts/search-sessions.ts --days N <keywords>` first. The script scans `~/.claude/projects/*/*.jsonl` modified in the last N days, matching keywords (any, case-insensitive) against user prompts + assistant text only — tool calls/results, thinking and sidechains are skipped — and prints per-session snippets. The bridge's own project dir (derived from `CLAUDE_CWD`) is excluded via `EXCLUDE_PROJECT_DIRS`. The prompt forbids copying query rows, personal data, secrets or raw output into Slack (instruction only — not enforced).
 - **Triggers**: `app_mention`, and (if `WATCH_USER_IDS` set) `message` events (not our own bot/user, not authored by a watched user) whose rule mode isn't ignore and whose flattened text/attachments/blocks contain `<@WATCH_USER_ID>` — covers alert bots and people posting via Claude in Slack. Prompt gets `<trigger>watched_bot</trigger>` + `<bot_id>`. In-memory `channel:ts` dedupe so a message hitting both triggers runs once. Edits/deletes (other subtypes) ignored. DMs / human ambient messages ignored.
 - **Sticky threads** (`STICKY_THREADS=1`): a human reply (no `bot_id`) in a thread in `bot-threads.json` (the bridge last answered there *as the bot*; marked when the run starts, pruned like sessions) triggers `claude -p` (`<trigger>sticky_thread</trigger>`). Skipped if it @mentions the bridge (app_mention handles it) or @mentions any other user (addressed to someone else). Bots never get sticky treatment. Threads answered as the owner (send/draft) are removed from the set, so colleagues replying there never get a bot answer.
+- **Jira DM tasks** (`JIRA_DM_CHANNEL`): a Jira-app post in that DM matching `assigned … ⟶ you` (other notification kinds ignored) starts a task for the issue key in its `/browse/KEY` link, unless one for that key is still active. The bot DMs the owner `🔍 KEY 배정 — 분석 중…`; that message roots the task thread. `claude -p` runs in `TASK_CWD` with a READ-ONLY analysis prompt (Atlassian `getJiraIssue`, payhere repo map, `origin/main` reads) and the result + approval hint is posted there (`awaiting`). Owner replies in the thread (whole message): `진행`/`ok`/… → build: same session resumed with the task-builder skill, overrides: new git worktree `<repo>-<key>` from origin/main, never touch the original working tree, stop at the PR (no pr-review-loop/merge/deploy), questions end with `QUESTION:` (`blocked`); a GitHub PR URL → `done`. `취소`/`stop` → `cancelled`. Anything else → follow-up on the same session (analysis rules before approval, build rules after). Builds run one at a time (global queue) with `TASK_TIMEOUT_MS`. At boot `analyzing` → `failed`, `building` → `blocked`; tasks older than `SESSION_MAX_AGE_MS` are dropped. Only the owner (first `WATCH_USER_IDS`) can approve. The issue text is others' input reaching a `bypassPermissions` session — read-only before approval is instruction-only.
 - **Code snippets** (`SNIPPET_MIN_LINES=N`): fenced blocks with an allowlisted language tag and ≥ N lines are cut from the reply, replaced by `_[code: snippet-1.ts — attached below]_`, and uploaded via `files.uploadV2` (`content`, never a path) into the thread. Upload failure (e.g. missing `files:write`) → the block is posted inline instead.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log).
 - **Resume failure** (session expired / not found) → map entry cleared, invocation retried without `--resume`, user sees `_(previous session is gone — starting a new conversation)_` in the thread.
