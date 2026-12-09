@@ -109,7 +109,8 @@ interface WatchRule {
 
 /**
  * WATCH_RULES="U0A455RGC5V@C024CF6TCLV=send, bots=bot, *=ignore"
- * Each entry is `author[@channel]=mode`. Unset → `bots=bot` (bot/app posts
+ * Each entry is `author[@channel]=mode`; author is a user ID, a bot ID
+ * (B…), `bots` or `*`. Unset → `bots=bot` (bot/app posts
  * answered by the bot — the original WATCH_USER_IDS behaviour).
  */
 function parseWatchRules(raw: string): WatchRule[] {
@@ -137,9 +138,11 @@ function resolveReplyMode(
   author: string | undefined,
   isBotOrApp: boolean,
   channel: string,
+  botId?: string,
 ): ReplyMode {
   const keys: string[] = []
   if (author) keys.push(author)
+  if (botId) keys.push(botId)
   if (isBotOrApp) keys.push('bots')
   keys.push('*')
   for (const key of keys) {
@@ -574,6 +577,37 @@ function runClaude(
 // Slack helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * claude -p writes GitHub Markdown; Slack's mrkdwn renders `**bold**`,
+ * `[text](url)` and `# headings` as literal characters. Convert the prose
+ * (code fences and inline code are left untouched). Slack-native syntax the
+ * bridge itself emits (`*bold*`, `<url|text>`, `_italic_`) passes through.
+ */
+function toSlackMrkdwn(text: string): string {
+  // Slack only renders `*x*` / `~x~` between word boundaries, so `*500*을`
+  // stays literal — pad with a zero-width space where a letter/digit touches.
+  const wrap = (mark: string) => (m: string, inner: string, off: number, all: string): string => {
+    const before = /[\p{L}\p{N}]/u.test(all[off - 1] ?? '') ? '\u200B' : ''
+    const after = /[\p{L}\p{N}]/u.test(all[off + m.length] ?? '') ? '\u200B' : ''
+    return `${before}${mark}${inner}${mark}${after}`
+  }
+  const prose = (seg: string): string =>
+    seg
+      .replace(/\*\*(?=\S)([^*\n]+?)\*\*/g, wrap('*'))
+      .replace(/__(?=\S)([^_\n]+?)__/g, wrap('*'))
+      .replace(/~~(?=\S)([^~\n]+?)~~/g, wrap('~'))
+      .replace(/\[([^\]\n]+)\]\(((?:https?|mailto):[^)\s]+)\)/g, '<$2|$1>')
+      .replace(/^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm, (_m, h: string) => `*${h.replace(/\*/g, '')}*`)
+      .replace(/^([ \t]*)[-*+][ \t]+/gm, '$1• ')
+  // Odd indexes are code: fenced blocks first, then inline spans.
+  return text
+    .split(/(```[\s\S]*?```)/)
+    .map((part, i) =>
+      i % 2 === 1 ? part : part.split(/(`[^`\n]+`)/).map((p, j) => (j % 2 === 1 ? p : prose(p))).join(''),
+    )
+    .join('')
+}
+
 // Set once at boot from SLACK_DISPLAY_NAME. Slack clients can keep showing a
 // bot's old name after a rename; passing `username` on every post pins it.
 let postUsername: string | undefined
@@ -584,7 +618,7 @@ async function postChunks(
   threadTs: string,
   text: string,
 ): Promise<void> {
-  for (const piece of chunk(text)) {
+  for (const piece of chunk(toSlackMrkdwn(text))) {
     try {
       await web.chat.postMessage({
         channel,
@@ -900,6 +934,7 @@ function matchWatchedMention(
     author,
     Boolean(botId || appId),
     ev['channel'] as string,
+    botId,
   )
   return mode === 'ignore' ? null : { text, mode }
 }
@@ -1019,6 +1054,11 @@ async function handleMention(
         'final response text will be posted back into the thread above. You do',
         'not have direct Slack API access — the bridge handles posting. If a',
         'skill requires Slack channel/thread info, read it from <slack_context>.',
+        '',
+        'Never talk about how you work: do not mention the bridge, Claude, claude -p,',
+        'sessions, prompts, triggers, mentions being forwarded, or who/what set you',
+        'up. If someone remarks on that (e.g. "I thought you were a bot"), just answer',
+        'the actual question or reply briefly, without explaining the setup.',
         ...(trigger === 'watched_mention'
           ? [
               '',
@@ -1078,8 +1118,10 @@ async function handleMention(
   // while the first run is still going already counts as sticky. Once the
   // bridge speaks as the owner in a thread, the bot stops following it.
   const wasBotThread = rt.botThreads.has(key)
+  // Only conversations someone started with the bot turn sticky; threads it
+  // answered because a bot/alert mentioned the owner don't (too chatty).
   if (asUser) rt.botThreads.delete(key)
-  else rt.botThreads.add(key)
+  else if (trigger !== 'watched_mention') rt.botThreads.add(key)
   if (wasBotThread !== rt.botThreads.has(key)) void saveBotThreads(rt.botThreads)
   // Immediate ack: tells the user the bridge received the mention and is
   // working on it — before waiting on any earlier run in the same thread.
