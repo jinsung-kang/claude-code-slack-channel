@@ -173,6 +173,8 @@ interface Config {
   taskCwd: string
   /** Timeout for one approved build run. */
   taskTimeoutMs: number
+  /** The bot's own DM with the owner (D…). '' = resolve via conversations.open at boot. */
+  ownerDmChannel: string
 }
 
 function loadEnv(): Config {
@@ -287,6 +289,7 @@ function loadEnv(): Config {
     jiraDmChannel,
     taskCwd,
     taskTimeoutMs,
+    ownerDmChannel: envFirst('OWNER_DM_CHANNEL').trim(),
   }
 }
 
@@ -712,6 +715,10 @@ interface Runtime {
   sessions: SessionMap
   botThreads: Set<string>
   tasks: TaskMap
+  /** Where the bot DMs the owner: its own D… DM. Falls back to the owner's
+   * user ID, which Slack may deliver to the "Slack notifications" DM instead
+   * — read-only, so task threads there can't be answered. */
+  ownerDm: string
   selfBotId: string
   botUserId: string
 }
@@ -720,7 +727,7 @@ interface Runtime {
 // Bot-message watch: bot posts that @mention a watched user
 // ---------------------------------------------------------------------------
 
-type Trigger = 'app_mention' | 'watched_mention' | 'sticky_thread'
+type Trigger = 'app_mention' | 'watched_mention' | 'sticky_thread' | 'owner_dm'
 
 // Per-thread serialization: two runs on the same thread would both
 // `--resume` the same session and fork it. Chain them instead; different
@@ -764,6 +771,22 @@ function matchStickyThreadMessage(rt: Runtime, ev: Record<string, unknown>): boo
   // `<@U_colleague> 이거 봐줘` is addressed to someone else — stay out.
   if (/<@[UW][A-Z0-9]+(\|[^>]*)?>/.test(text)) return false
   return true
+}
+
+/**
+ * `message` event filter for the owner's own DM with the bot (`rt.ownerDm`):
+ * any plain message the owner types there — top-level or in a thread — is a
+ * command, no @mention needed. Jira task threads are matched before this.
+ * Nobody else (people, bots, apps) can trigger it.
+ */
+function matchOwnerDmMessage(rt: Runtime, ev: Record<string, unknown>): boolean {
+  if (!rt.ownerDm.startsWith('D')) return false
+  if (ev['channel'] !== rt.ownerDm) return false
+  const subtype = ev['subtype'] as string | undefined
+  if (subtype !== undefined && subtype !== 'thread_broadcast') return false
+  if (ev['bot_id'] || ev['app_id']) return false
+  const owner = [...rt.cfg.watchUserIds][0]
+  return !!owner && ev['user'] === owner
 }
 
 // Dedupe across event types. A bot message that @mentions both the bridge
@@ -883,9 +906,8 @@ function matchWatchedMention(
 
 /** Best-effort DM from the bot to the owner (first WATCH_USER_IDS entry). */
 async function notifyOwner(rt: Runtime, text: string): Promise<void> {
-  const owner = [...rt.cfg.watchUserIds][0]
-  if (!owner) return
-  await postChunks(rt.web, owner, '', text)
+  if (!rt.ownerDm) return
+  await postChunks(rt.web, rt.ownerDm, '', text)
 }
 
 async function handleMention(
@@ -902,7 +924,7 @@ async function handleMention(
   const threadTs = (ev['thread_ts'] as string | undefined) ?? ts
   const rawText = textOverride ?? (ev['text'] as string | undefined) ?? ''
 
-  if (!rt.cfg.allowedChannels.has(channel)) {
+  if (trigger !== 'owner_dm' && !rt.cfg.allowedChannels.has(channel)) {
     console.error(
       `[bridge] drop (channel not allowed): channel=${channel} user=${user ?? '?'} ts=${ts}`,
     )
@@ -1364,12 +1386,11 @@ async function startJiraTask(
       return
     }
   }
-  const owner = taskOwner(rt)
   let channel = ''
   let threadTs = ''
   try {
     const res = await rt.web.chat.postMessage({
-      channel: owner,
+      channel: rt.ownerDm,
       text: `🔍 *<${hit.issueUrl}|${hit.issueKey}>* 이(가) 배정됐습니다 — 분석 중…`,
       ...(postUsername ? { username: postUsername } : {}),
       unfurl_links: false,
@@ -1565,7 +1586,29 @@ async function main(): Promise<void> {
   console.error(`[bridge] state dir: ${STATE_DIR}`)
   console.error(`[bridge] sessions loaded: ${sessions.size}`)
 
-  const rt: Runtime = { web, cfg, sessions, botThreads, tasks, selfBotId, botUserId }
+  // The bot's own DM with the owner. Posting to the owner's *user ID* can
+  // land in Slack's read-only "Slack notifications" DM, where task threads
+  // can't be answered — so resolve the real D… channel.
+  const owner = [...cfg.watchUserIds][0] ?? ''
+  let ownerDm = cfg.ownerDmChannel
+  if (!ownerDm && owner) {
+    try {
+      const res = await web.conversations.open({ users: owner })
+      ownerDm = ((res.channel as Record<string, unknown> | undefined)?.['id'] as string | undefined) ?? ''
+    } catch (err) {
+      console.error(
+        '[bridge] conversations.open failed (add bot scope im:write or set OWNER_DM_CHANNEL):',
+        err instanceof Error ? err.message : err,
+      )
+    }
+  }
+  if (!ownerDm) ownerDm = owner
+  if (owner) console.error(`[bridge] owner DM: ${ownerDm}${ownerDm === owner ? ' (user ID fallback)' : ''}`)
+  if (cfg.jiraDmChannel && ownerDm === owner) {
+    console.error('[bridge] warning: jira task threads may land in the read-only "Slack notifications" DM — set OWNER_DM_CHANNEL')
+  }
+
+  const rt: Runtime = { web, cfg, sessions, botThreads, tasks, ownerDm, selfBotId, botUserId }
 
   socket.on('app_mention', async ({ event, ack }) => {
     await ack()
@@ -1623,6 +1666,8 @@ async function main(): Promise<void> {
       trigger = 'watched_mention'
       text = watched.text
       mode = watched.mode
+    } else if (matchOwnerDmMessage(rt, ev)) {
+      trigger = 'owner_dm'
     } else if (matchStickyThreadMessage(rt, ev)) {
       trigger = 'sticky_thread'
     } else {
