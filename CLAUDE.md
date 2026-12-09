@@ -48,6 +48,7 @@ SLACK_STATE_DIR=/custom/dir  # override state directory (default: <CLAUDE_CWD>/.
 JIRA_DM_CHANNEL=D07K0R7200H  # owner's DM with the Jira app: assignments → analysis → approval → build (default: off)
 TASK_CWD=/abs/Projects       # cwd for Jira task runs (required with JIRA_DM_CHANNEL)
 TASK_TIMEOUT_MS=7200000      # timeout of one approved build run (default 2h)
+STYLE_GUIDE_FILE=/abs/guide.md # wording guide inlined into Slack-facing prompts (default: <state>/style-guide.md if present)
 OWNER_DM_CHANNEL=D0CQ9SX3745 # the bot's own DM with the owner (default: conversations.open, needs im:write; else the owner's user ID)
 ```
 
@@ -62,6 +63,7 @@ Bot token scopes: `app_mentions:read`, `chat:write`, `reactions:write`. Event su
 ├── .env            # tokens (chmod 0o600)
 ├── sessions.json   # { "<channel>:<thread_ts>": "<claude_session_id>", ... } (chmod 0o600)
 ├── bot-threads.json # ["<channel>:<thread_ts>", ...] threads last answered as the bot — sticky candidates (chmod 0o600)
+├── style-guide.md  # optional wording guide (formal tone + anti-AI-tell rules), re-read every run
 └── jira-tasks.json # { "<bot-dm>:<thread_ts>": { issueKey, phase, sessionId, ... } } Jira DM tasks (chmod 0o600)
 ```
 
@@ -77,6 +79,7 @@ Atomic write: `sessions.json.tmp.<pid>` → `rename()`. Parallel `claude -p` spa
 - **Sticky threads** (`STICKY_THREADS=1`): a human reply (no `bot_id`) in a thread in `bot-threads.json` (the bridge answered there *as the bot* after an @mention, owner DM or sticky reply — watched-mention answers never make a thread sticky; marked when the run starts, pruned like sessions) triggers `claude -p` (`<trigger>sticky_thread</trigger>`). Skipped if it @mentions the bridge (app_mention handles it) or @mentions any other user (addressed to someone else). Bots never get sticky treatment. Threads answered as the owner (send/draft) are removed from the set, so colleagues replying there never get a bot answer.
 - **Jira DM tasks** (`JIRA_DM_CHANNEL`): a Jira-app post in that DM matching `assigned … ⟶ you` (other notification kinds ignored) starts a task for the issue key in its `/browse/KEY` link, unless one for that key is still active. The bot DMs the owner `🔍 KEY 배정 — 분석 중…`; that message roots the task thread. `claude -p` runs in `TASK_CWD` with a READ-ONLY analysis prompt (Atlassian `getJiraIssue`, payhere repo map, `origin/main` reads) and the result + approval hint is posted there (`awaiting`). Owner replies in the thread (whole message): `진행`/`ok`/… → build: same session resumed with the task-builder skill, overrides: new git worktree `<repo>-<key>` from origin/main, never touch the original working tree, stop at the PR (no pr-review-loop/merge/deploy), questions end with `QUESTION:` (`blocked`); a GitHub PR URL → `done`. `취소`/`stop` → `cancelled`. Anything else → follow-up on the same session (analysis rules before approval, build rules after). Builds run one at a time (global queue) with `TASK_TIMEOUT_MS`. At boot `analyzing` → `failed`, `building` → `blocked`; tasks older than `SESSION_MAX_AGE_MS` are dropped. Only the owner (first `WATCH_USER_IDS`) can approve. The issue text is others' input reaching a `bypassPermissions` session — read-only before approval is instruction-only.
 - **Owner DM commands**: any plain message the owner (first `WATCH_USER_IDS`) types in the bot DM (`OWNER_DM_CHANNEL` / `conversations.open`, must be a D… id) runs `claude -p` like an @mention (`<trigger>owner_dm</trigger>`, no mention needed, `ALLOWED_CHANNELS` not required); the answer goes in that message's thread, and thread replies resume the session. Jira task threads keep their own flow. Other authors, bots and apps are ignored.
+- **Style guide** (`STYLE_GUIDE_FILE`, default `<state>/style-guide.md`): if the file exists, its text is inlined as `<style_guide>` at the end of every Slack-facing prompt (mentions, owner DM, send/draft, Jira analysis/build/follow-up). Re-read on each run, so edits need no restart. Wording only — it never overrides where/what to post.
 - **Slack formatting**: every post goes through `toSlackMrkdwn` — `**bold**`/`__bold__` → `*bold*`, `~~x~~` → `~x~`, `[t](url)` → `<url|t>`, `# heading` → `*heading*`, `-`/`*` bullets → `•`; code fences and inline code untouched. A zero-width space pads `*`/`~` that touch a letter (Slack needs word boundaries, e.g. `*500*을`).
 - **Code snippets** (`SNIPPET_MIN_LINES=N`): fenced blocks with an allowlisted language tag and ≥ N lines are cut from the reply, replaced by `_[code: snippet-1.ts — attached below]_`, and uploaded via `files.uploadV2` (`content`, never a path) into the thread. Upload failure (e.g. missing `files:write`) → the block is posted inline instead.
 - **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log).
