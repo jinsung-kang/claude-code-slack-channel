@@ -171,7 +171,7 @@ Lid close / lid open is handled automatically by the `@slack/socket-mode` librar
 |---|---|---|
 | `SLACK_BOT_TOKEN` | — (required, in `.env`) | `xoxb-…` bot token |
 | `SLACK_APP_TOKEN` | — (required, in `.env`) | `xapp-…` app-level token for Socket Mode |
-| `ALLOWED_CHANNELS` | — (required, in `.env` or env) | Comma-separated list of channel IDs the bot will respond in |
+| `ALLOWED_CHANNELS` | — (required, in `.env` or env) | Comma-separated channel IDs where *watched mentions* (posts that @mention you) are handled. Direct @mentions of the bot work in any channel it's invited to. |
 | `WATCH_USER_IDS` | — (off) | Comma-separated Slack user IDs (`U…`). A **bot-posted** message in an allowed channel that @mentions one of them (e.g. an alert bot, or a teammate asking through Claude in Slack) is handed to `claude -p` and answered in its thread — no @mention of this bot needed. Needs the extra scopes/events above. |
 | `WATCH_RULES` | `bots=bot` | Per-author handling of `WATCH_USER_IDS` mentions. Comma-separated `author[@channel]=mode`; author = user ID, bot ID (`B…`), `bots` (bot/app posts) or `*`; mode = `send` (claude replies as you via the claude.ai Slack connector — "Sent using @Claude"), `draft` (saves a Slack draft for you to send), `bot` (bridge replies as the bot), `ignore`. Most specific rule wins; no match = ignore. Example: `U0A455RGC5V@C024CF6TCLV=send,bots=bot,*=ignore`. send/draft need the Slack connector connected in `claude mcp list`. |
 | `JIRA_DM_CHANNEL` | off | Your DM with the Jira app (e.g. `D07K0R7200H`). An "assigned … ⟶ you" notification there → read-only analysis DM'd to you → reply `진행` in that thread → task-builder implements it in a new git worktree and stops at the PR. Needs `TASK_CWD`, `WATCH_USER_IDS` and the user-token setup below. |
@@ -209,7 +209,8 @@ At boot the bridge prunes entries whose Slack `thread_ts` is older than `SESSION
 ## Behavior notes
 
 - **Triggers**: `app_mention` (the bot is explicitly `@` mentioned), plus — when `WATCH_USER_IDS` is set — messages posted by a bot or app (a `bot_id`, or an `app_id` for people posting through an app such as the Claude connector; never this bridge's own) that @mention a watched user. Text from `attachments` / `blocks` is flattened into the prompt. A message hitting both triggers runs once. DMs / human ambient messages are ignored.
-- **Channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log only).
+- **Watched mention in a channel not in `ALLOWED_CHANNELS`** → silent drop (stderr log only). Direct @mentions of the bot are answered in any channel the bot is a member of. A `WATCH_RULES` entry that names an exact author with no `@channel` (e.g. `B0AK98309U6=bot`) is answered in every channel the bot is a member of.
+- **Owner notes** — in `bot` mode, anything the owner must decide or do is cut from the thread reply (from an `OWNER_NOTE:` line on) and DM'd to you with a link to the thread.
 - **Thread continuity**: the first mention in a thread creates a new Claude session; subsequent mentions in that same thread reuse it via `--resume <session_id>`.
 - **Session retention**: at boot, any `sessions.json` entry whose Slack `thread_ts` is older than `SESSION_MAX_AGE_MS` (default **7 days**) is dropped. This keeps the map from growing unbounded as old threads fall out of use. A log line `[bridge] pruned N stale session entries (older than 7d)` is emitted only when something was actually removed. Re-mentioning a pruned thread simply starts a fresh Claude session there. Set `SESSION_MAX_AGE_MS=0` to keep everything forever.
 - **Resume failure** (session expired / not found on Claude's side) → the stale mapping is cleared, the call is retried from scratch, and the thread gets a `_(previous session is gone — starting a new conversation)_` notice.
@@ -259,7 +260,7 @@ If that path isn't what you expect, something is off with `CLAUDE_CWD` or `SLACK
 
 - `.env` is `chmod 0600` on every boot; tokens are never logged.
 - `spawn` uses positional args (`shell: false`), so Slack message text never goes through a shell.
-- `@mention` text becomes the Claude prompt verbatim — **`ALLOWED_CHANNELS` is your trust boundary**. Anyone who can mention the bot in an allowed channel can invoke `claude -p` with arbitrary content. Don't add public channels; don't let the bot operate against sensitive repos without a channel-level ACL upstream.
+- `@mention` text becomes the Claude prompt verbatim, and direct @mentions are **not** limited by `ALLOWED_CHANNELS`: anyone in a channel the bot was invited to (any member can invite it to a public channel) can invoke `claude -p` with arbitrary content and your permissions/connectors. Channel membership of the bot is the trust boundary.
 - Self-echo guard: the bot's own posts are dropped via `bot_id === selfBotId`.
 - Peer-bot mentions pass through (rare because `app_mention` fires only on explicit @s).
 

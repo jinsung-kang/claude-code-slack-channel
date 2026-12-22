@@ -132,6 +132,10 @@ function parseWatchRules(raw: string): WatchRule[] {
 /**
  * Most specific rule wins: author+channel > author > bots+channel > bots >
  * *+channel > *. No match → ignore.
+ *
+ * `anyChannel` is true when the winning rule names this exact author (user ID
+ * or bot ID) without a channel — "whenever X mentions the owner, wherever the
+ * bot is". Such mentions skip the ALLOWED_CHANNELS gate.
  */
 function resolveReplyMode(
   rules: WatchRule[],
@@ -139,7 +143,7 @@ function resolveReplyMode(
   isBotOrApp: boolean,
   channel: string,
   botId?: string,
-): ReplyMode {
+): { mode: ReplyMode; anyChannel: boolean } {
   const keys: string[] = []
   if (author) keys.push(author)
   if (botId) keys.push(botId)
@@ -147,11 +151,14 @@ function resolveReplyMode(
   keys.push('*')
   for (const key of keys) {
     const scoped = rules.find((r) => r.author === key && r.channel === channel)
-    if (scoped) return scoped.mode
+    if (scoped) return { mode: scoped.mode, anyChannel: false }
     const global = rules.find((r) => r.author === key && r.channel === undefined)
-    if (global) return global.mode
+    if (global) {
+      const named = key !== 'bots' && key !== '*'
+      return { mode: global.mode, anyChannel: named }
+    }
   }
-  return 'ignore'
+  return { mode: 'ignore', anyChannel: false }
 }
 
 interface Config {
@@ -934,8 +941,11 @@ function collectBotText(ev: Record<string, unknown>): string {
 function matchWatchedMention(
   rt: Runtime,
   ev: Record<string, unknown>,
-): { text: string; mode: ReplyMode } | null {
+): { text: string; mode: ReplyMode; anyChannel: boolean } | null {
   if (rt.cfg.watchUserIds.size === 0) return null
+  // DMs between the owner and someone else (seen via the user-token
+  // message.im event) — the bot is not in them and could not reply there.
+  if (((ev['channel'] as string | undefined) ?? '').startsWith('D')) return null
   // Edits/deletes/joins etc. come with other subtypes — only fresh posts.
   const subtype = ev['subtype'] as string | undefined
   if (subtype !== undefined && subtype !== 'bot_message' && subtype !== 'thread_broadcast') {
@@ -955,14 +965,27 @@ function matchWatchedMention(
     if (text.includes(`<@${uid}>`) || text.includes(`<@${uid}|`)) mentioned = true
   }
   if (!mentioned) return null
-  const mode = resolveReplyMode(
+  const { mode, anyChannel } = resolveReplyMode(
     rt.cfg.watchRules,
     author,
     Boolean(botId || appId),
     ev['channel'] as string,
     botId,
   )
-  return mode === 'ignore' ? null : { text, mode }
+  return mode === 'ignore' ? null : { text, mode, anyChannel }
+}
+
+/** Line that splits a bot reply into the thread part and a private note to the owner. */
+const OWNER_NOTE_MARKER = 'OWNER_NOTE:'
+
+/** Cut everything from an `OWNER_NOTE:` line on out of the reply. */
+function splitOwnerNote(body: string): { reply: string; ownerNote: string } {
+  const lines = body.split('\n')
+  const i = lines.findIndex((l) => l.trim().startsWith(OWNER_NOTE_MARKER))
+  if (i < 0) return { reply: body, ownerNote: '' }
+  const first = lines[i]!.trim().slice(OWNER_NOTE_MARKER.length).trim()
+  const note = [first, ...lines.slice(i + 1)].join('\n').trim()
+  return { reply: lines.slice(0, i).join('\n').trim(), ownerNote: note }
 }
 
 /** Best-effort DM from the bot to the owner (first WATCH_USER_IDS entry). */
@@ -977,6 +1000,7 @@ async function handleMention(
   trigger: Trigger = 'app_mention',
   textOverride?: string,
   replyMode: ReplyMode = 'bot',
+  anyChannel = false,
 ): Promise<void> {
   const channel = ev['channel'] as string
   const user = ev['user'] as string | undefined
@@ -985,7 +1009,10 @@ async function handleMention(
   const threadTs = (ev['thread_ts'] as string | undefined) ?? ts
   const rawText = textOverride ?? (ev['text'] as string | undefined) ?? ''
 
-  if (trigger !== 'owner_dm' && !rt.cfg.allowedChannels.has(channel)) {
+  // ALLOWED_CHANNELS gates only watched mentions (someone mentioning the
+  // owner). Talking to the bot itself works in any channel it was invited to,
+  // and so do mentions by an author whose rule has no channel (anyChannel).
+  if (trigger === 'watched_mention' && !anyChannel && !rt.cfg.allowedChannels.has(channel)) {
     console.error(
       `[bridge] drop (channel not allowed): channel=${channel} user=${user ?? '?'} ts=${ts}`,
     )
@@ -1091,6 +1118,15 @@ async function handleMention(
               'This message mentions the bridge owner — nobody @mentioned you',
               'directly. Handle the request/alert in <user_message> on the',
               "owner's behalf; if there is nothing actionable, reply briefly saying so.",
+              '',
+              'Owner notice: if the owner personally needs to know or do something',
+              '(a decision, approval, commitment, review, credential/secret or production',
+              'change, a deadline, or anything you could not answer on their behalf),',
+              `end your response with a line that is exactly "${OWNER_NOTE_MARKER}" followed`,
+              'by a short note to the owner (what is asked, by when, what you already',
+              'answered). Everything after that line is sent to the owner privately and',
+              'is NOT posted in the thread. Omit it when there is nothing for the owner.',
+              'Never copy secrets, keys or personal data into the note.',
             ]
           : []),
       ]
@@ -1183,7 +1219,9 @@ async function runAndReply(
   },
 ): Promise<void> {
   const { channel, ts, threadTs, key, prompt, userText, asUser, doneWord } = a
-  const link = `https://slack.com/archives/${channel}/p${ts.replace('.', '')}`
+  const link = `https://slack.com/archives/${channel}/p${ts.replace('.', '')}${
+    threadTs !== ts ? `?thread_ts=${threadTs}&cid=${channel}` : ''
+  }`
   // Read the session *after* the queue wait so a follow-up resumes the
   // session the previous run just saved.
   const prior = rt.sessions.get(key)
@@ -1249,7 +1287,14 @@ async function runAndReply(
     )
     return
   }
-  await postReply(rt, channel, threadTs, body.length > 0 ? body : '_(empty response)_')
+  const { reply, ownerNote } = splitOwnerNote(body)
+  if (reply.length > 0 || !ownerNote) {
+    await postReply(rt, channel, threadTs, reply.length > 0 ? reply : '_(empty response)_')
+  }
+  if (ownerNote) {
+    await notifyOwner(rt, `📌 확인이 필요합니다 — ${link}\n${ownerNote}`)
+    console.error(`[bridge] owner note sent channel=${channel} thread=${threadTs}`)
+  }
   void addReaction(rt.web, channel, ts, 'white_check_mark')
   console.error(
     `[bridge] claude -p ok channel=${channel} thread=${threadTs} session=${outcome.sessionId} out_len=${body.length}`,
@@ -1735,11 +1780,13 @@ async function main(): Promise<void> {
     let trigger: Trigger
     let text: string | undefined
     let mode: ReplyMode = 'bot'
+    let anyChannel = false
     const watched = matchWatchedMention(rt, ev)
     if (watched !== null) {
       trigger = 'watched_mention'
       text = watched.text
       mode = watched.mode
+      anyChannel = watched.anyChannel
     } else if (matchOwnerDmMessage(rt, ev)) {
       trigger = 'owner_dm'
     } else if (matchStickyThreadMessage(rt, ev)) {
@@ -1747,7 +1794,7 @@ async function main(): Promise<void> {
     } else {
       return
     }
-    handleMention(rt, ev, trigger, text, mode).catch((err) => {
+    handleMention(rt, ev, trigger, text, mode, anyChannel).catch((err) => {
       const channel = ev['channel'] as string
       const ts = ev['ts'] as string
       const threadTs = (ev['thread_ts'] as string | undefined) ?? ts
