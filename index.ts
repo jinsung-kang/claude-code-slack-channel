@@ -254,8 +254,8 @@ function loadEnv(): Config {
   )
   if (allowedChannels.size === 0) {
     console.error(
-      '[bridge] ALLOWED_CHANNELS is empty — every mention will be dropped. ' +
-        'Set it in .env or env var: ALLOWED_CHANNELS=C01...,C02...',
+      '[bridge] ALLOWED_CHANNELS is empty — watched mentions are handled only by ' +
+        'approve rules and rules naming an exact author.',
     )
   }
 
@@ -952,9 +952,10 @@ function collectBotText(ev: Record<string, unknown>): string {
  * resolve the reply mode from WATCH_RULES by its author. Returns the
  * flattened text + mode, or null when it does not apply / resolves to ignore.
  *
- * "bots" covers `bot_id` posts and `app_id` posts — the latter is a person
- * posting through an app (e.g. the Claude connector): it carries the human's
- * `user` but no `bot_id`. A rule for that human's own ID still wins.
+ * "bots" covers `bot_id` posts and `app_id` posts without a `user`. A person
+ * posting through an app (e.g. the Claude connector) carries their own
+ * `user` and no `bot_id` — that is a human, so it falls through to the `*`
+ * rule (or a rule for that person's ID), not `bots`.
  */
 function matchWatchedMention(
   rt: Runtime,
@@ -986,7 +987,7 @@ function matchWatchedMention(
   const { mode, anyChannel } = resolveReplyMode(
     rt.cfg.watchRules,
     author,
-    Boolean(botId || appId),
+    Boolean(botId || (appId && !author)),
     ev['channel'] as string,
     botId,
   )
