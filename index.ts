@@ -55,6 +55,8 @@ const SESSIONS_FILE = join(STATE_DIR, 'sessions.json')
 const BOT_THREADS_FILE = join(STATE_DIR, 'bot-threads.json')
 // Jira DM tasks (JIRA_DM_CHANNEL): approval thread → task state.
 const TASKS_FILE = join(STATE_DIR, 'jira-tasks.json')
+// Approve-mode drafts waiting for the owner's click (WATCH_RULES …=approve).
+const APPROVALS_FILE = join(STATE_DIR, 'approvals.json')
 
 const CLAUDE_BIN = process.env['CLAUDE_BIN'] ?? 'claude'
 
@@ -96,8 +98,8 @@ const SLACK_TEXT_LIMIT = 3500 // leave some headroom below Slack's 4000-char cap
  *   bot    — the bridge posts claude's answer as the bot.
  *   ignore — do nothing.
  */
-type ReplyMode = 'send' | 'draft' | 'bot' | 'ignore'
-const REPLY_MODES: readonly ReplyMode[] = ['send', 'draft', 'bot', 'ignore']
+type ReplyMode = 'send' | 'draft' | 'approve' | 'bot' | 'ignore'
+const REPLY_MODES: readonly ReplyMode[] = ['send', 'draft', 'approve', 'bot', 'ignore']
 
 interface WatchRule {
   /** A Slack user ID, `bots` (any bot/app-posted message) or `*` (anyone). */
@@ -187,6 +189,8 @@ interface Config {
   ownerDmChannel: string
   /** Markdown style guide inlined into every Slack-facing prompt ('' = none). */
   styleGuideFile: string
+  /** Owner's user token (xoxp-, scope chat:write): approved drafts are posted with it. '' = none. */
+  userToken: string
 }
 
 function loadEnv(): Config {
@@ -284,6 +288,14 @@ function loadEnv(): Config {
       process.exit(1)
     }
   }
+  const userToken = envFirst('SLACK_USER_TOKEN').trim()
+  if (userToken && !userToken.startsWith('xoxp-')) {
+    console.error('[bridge] SLACK_USER_TOKEN must start with xoxp-')
+    process.exit(1)
+  }
+  if (watchRules.some((r) => r.mode === 'approve') && !userToken) {
+    console.error('[bridge] warning: WATCH_RULES uses approve but SLACK_USER_TOKEN is unset — approved drafts cannot be sent')
+  }
   const taskTimeoutRaw = Number(envFirst('TASK_TIMEOUT_MS'))
   const taskTimeoutMs =
     Number.isFinite(taskTimeoutRaw) && taskTimeoutRaw >= 60_000 ? taskTimeoutRaw : 2 * 60 * 60 * 1000
@@ -303,6 +315,7 @@ function loadEnv(): Config {
     taskTimeoutMs,
     ownerDmChannel: envFirst('OWNER_DM_CHANNEL').trim(),
     styleGuideFile: envFirst('STYLE_GUIDE_FILE').trim() || join(STATE_DIR, 'style-guide.md'),
+    userToken,
   }
 }
 
@@ -488,12 +501,14 @@ function isResumeFailure(stderr: string, stdout: string): boolean {
 function runClaude(
   prompt: string,
   resumeId: string | undefined,
-  opts: { cwd?: string; timeoutMs?: number } = {},
+  opts: { cwd?: string; timeoutMs?: number; disallowedTools?: string[] } = {},
 ): Promise<ClaudeResult | ClaudeFailure> {
   const timeoutMs = opts.timeoutMs ?? CLAUDE_TIMEOUT_MS
   return new Promise((resolve) => {
     const args = ['-p', prompt, '--output-format', 'json']
     if (resumeId) args.push('--resume', resumeId)
+    // One comma-separated value, last, so the variadic flag can't swallow anything.
+    if (opts.disallowedTools?.length) args.push('--disallowedTools', opts.disallowedTools.join(','))
 
     const ac = new AbortController()
     const to = setTimeout(() => ac.abort(), timeoutMs)
@@ -788,6 +803,9 @@ interface Runtime {
   ownerDm: string
   selfBotId: string
   botUserId: string
+  /** Posts as the owner (SLACK_USER_TOKEN); null when unset. */
+  userWeb: WebClient | null
+  approvals: ApprovalMap
 }
 
 // ---------------------------------------------------------------------------
@@ -972,7 +990,25 @@ function matchWatchedMention(
     ev['channel'] as string,
     botId,
   )
-  return mode === 'ignore' ? null : { text, mode, anyChannel }
+  // approve never posts without the owner's click, so it needs no channel allowlist.
+  return mode === 'ignore' ? null : { text, mode, anyChannel: anyChannel || mode === 'approve' }
+}
+
+/** SESSION_CONTEXT_DAYS: tell claude -p to search the owner's recent sessions first. */
+function sessionContextLines(rt: Runtime): string[] {
+  if (rt.cfg.sessionContextDays <= 0) return []
+  return [
+    '',
+    "Context: before answering, check the owner's recent Claude Code work for",
+    'anything related by running (Bash):',
+    `  bun ${SEARCH_SESSIONS_SCRIPT} --days ${rt.cfg.sessionContextDays} <keyword> [keyword...]`,
+    'with 2-4 distinctive keywords from the message (ticket IDs like SSC-1234,',
+    'repo/service/feature names, Korean and English terms). Any keyword matches.',
+    'Use what you find only to inform the answer (status, decisions, progress).',
+    'NEVER carry into Slack: query results or row data, customer/personal data,',
+    'tokens, secrets, credentials, or raw file/command output. If nothing',
+    'relevant turns up, answer normally without mentioning the search.',
+  ]
 }
 
 /** Line that splits a bot reply into the thread part and a private note to the owner. */
@@ -1074,6 +1110,24 @@ async function handleMention(
   // what it acts on. Keeping it as structured tags instead of free-form
   // prose avoids ambiguity when the user's text itself contains phrases
   // like "channel" or "thread".
+  // approve: claude -p only drafts; the owner approves from a DM card and the
+  // bridge posts it under their name. The bot stays invisible in the channel.
+  if (trigger === 'watched_mention' && replyMode === 'approve') {
+    const key = threadKey(channel, threadTs)
+    if (rt.botThreads.delete(key)) void saveBotThreads(rt.botThreads)
+    await runInThreadQueue(key, () =>
+      draftForApproval(rt, {
+        channel,
+        ts,
+        threadTs,
+        sender: user ?? '',
+        botId,
+        userText,
+      }),
+    )
+    return
+  }
+
   const asUser =
     trigger === 'watched_mention' && (replyMode === 'send' || replyMode === 'draft')
   const owner = [...rt.cfg.watchUserIds][0] ?? 'unknown'
@@ -1131,21 +1185,7 @@ async function handleMention(
           : []),
       ]
 
-  const contextNote =
-    trigger === 'watched_mention' && rt.cfg.sessionContextDays > 0
-      ? [
-          '',
-          "Context: before answering, check the owner's recent Claude Code work for",
-          'anything related by running (Bash):',
-          `  bun ${SEARCH_SESSIONS_SCRIPT} --days ${rt.cfg.sessionContextDays} <keyword> [keyword...]`,
-          'with 2-4 distinctive keywords from the message (ticket IDs like SSC-1234,',
-          'repo/service/feature names, Korean and English terms). Any keyword matches.',
-          'Use what you find only to inform the answer (status, decisions, progress).',
-          'NEVER carry into Slack: query results or row data, customer/personal data,',
-          'tokens, secrets, credentials, or raw file/command output. If nothing',
-          'relevant turns up, answer normally without mentioning the search.',
-        ]
-      : []
+  const contextNote = trigger === 'watched_mention' ? sessionContextLines(rt) : []
 
   const prompt = [
     '<slack_context>',
@@ -1299,6 +1339,429 @@ async function runAndReply(
   console.error(
     `[bridge] claude -p ok channel=${channel} thread=${threadTs} session=${outcome.sessionId} out_len=${body.length}`,
   )
+}
+
+// ---------------------------------------------------------------------------
+// Approve mode (WATCH_RULES …=approve): someone mentions the owner → claude -p
+// drafts a reply (never posts) → the bot DMs the owner a card with the draft →
+// 전송 posts it in the original thread under the owner's name (SLACK_USER_TOKEN),
+// 수정 후 전송 opens an edit modal first, 건너뛰기 drops it.
+// ---------------------------------------------------------------------------
+
+type ApprovalStatus = 'pending' | 'sending' | 'sent' | 'skipped'
+
+interface Approval {
+  /** `<channel>:<message ts>` of the mention. */
+  id: string
+  channel: string
+  ts: string
+  threadTs: string
+  sender: string
+  original: string
+  draft: string
+  /** Private note to the owner (what to check before sending). */
+  note: string
+  /** Where the card lives (the bot DM) — chat.update target. */
+  cardChannel: string
+  cardTs: string
+  status: ApprovalStatus
+  createdAt: number
+  sentTs?: string
+}
+
+type ApprovalMap = Map<string, Approval>
+
+/** Slack send tools the draft run must not touch — the owner's click sends. */
+const SLACK_SEND_TOOLS = [
+  'mcp__claude_ai_Slack__slack_send_message',
+  'mcp__claude_ai_Slack__slack_send_message_draft',
+  'mcp__claude_ai_Slack__slack_schedule_message',
+]
+
+const NO_REPLY_RE = /^\s*NO_REPLY\b/
+
+function loadApprovals(): ApprovalMap {
+  if (!existsSync(APPROVALS_FILE)) return new Map()
+  try {
+    const parsed = JSON.parse(readFileSync(APPROVALS_FILE, 'utf-8')) as Record<string, Approval>
+    return new Map(Object.entries(parsed))
+  } catch (err) {
+    console.error(
+      '[bridge] approvals.json unreadable — starting empty:',
+      err instanceof Error ? err.message : err,
+    )
+    return new Map()
+  }
+}
+
+function saveApprovals(map: ApprovalMap): Promise<void> {
+  saveChain = saveChain.then(() => {
+    const tmp = `${APPROVALS_FILE}.tmp.${process.pid}`
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(map.entries()), null, 2), { mode: 0o600 })
+    renameSync(tmp, APPROVALS_FILE)
+  }).catch((err) => {
+    console.error(
+      '[bridge] approvals.json save failed:',
+      err instanceof Error ? err.message : err,
+    )
+  })
+  return saveChain
+}
+
+/** Boot: drop old entries; a send cut off by the restart goes back to pending. */
+function settleApprovalsAtBoot(map: ApprovalMap, maxAgeMs: number): boolean {
+  let changed = false
+  const cutoff = Date.now() - maxAgeMs
+  for (const [id, a] of map) {
+    if (maxAgeMs > 0 && a.createdAt < cutoff) {
+      map.delete(id)
+      changed = true
+    } else if (a.status === 'sending') {
+      a.status = 'pending'
+      changed = true
+    }
+  }
+  return changed
+}
+
+function messageLink(channel: string, ts: string, threadTs?: string): string {
+  const base = `https://slack.com/archives/${channel}/p${ts.replace('.', '')}`
+  return threadTs && threadTs !== ts ? `${base}?thread_ts=${threadTs}&cid=${channel}` : base
+}
+
+function clip(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max - 1) + '…' : text
+}
+
+/**
+ * The DM card. `buttons`: 'pending' = 전송/수정 후 전송/건너뛰기, 'force' = the
+ * owner already replied in the thread → 그래도 전송/건너뛰기, 'none' = settled.
+ */
+function approvalBlocks(
+  a: Approval,
+  buttons: 'pending' | 'force' | 'none',
+  banner?: string,
+): Record<string, unknown>[] {
+  const quoted = clip(a.original, 1500)
+    .split('\n')
+    .map((l) => `> ${l}`)
+    .join('\n')
+  const blocks: Record<string, unknown>[] = [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `📩 <#${a.channel}> · ${a.sender ? `<@${a.sender}>` : '누군가'}님이 언급했습니다 · <${messageLink(a.channel, a.ts, a.threadTs)}|원문 보기>\n${quoted}`,
+      },
+    },
+    { type: 'divider' },
+    {
+      type: 'section',
+      text: { type: 'mrkdwn', text: `*답변 초안*\n${clip(toSlackMrkdwn(a.draft), 2900)}` },
+    },
+  ]
+  if (a.note) {
+    blocks.push({
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: clip(`📌 ${toSlackMrkdwn(a.note)}`, 2900) }],
+    })
+  }
+  if (banner) {
+    blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: clip(banner, 2900) }] })
+  }
+  if (buttons === 'pending') {
+    blocks.push({
+      type: 'actions',
+      block_id: 'approval',
+      elements: [
+        { type: 'button', action_id: 'approval_send', value: a.id, style: 'primary', text: { type: 'plain_text', text: '전송' } },
+        { type: 'button', action_id: 'approval_edit', value: a.id, text: { type: 'plain_text', text: '수정 후 전송' } },
+        { type: 'button', action_id: 'approval_skip', value: a.id, text: { type: 'plain_text', text: '건너뛰기' } },
+      ],
+    })
+  } else if (buttons === 'force') {
+    blocks.push({
+      type: 'actions',
+      block_id: 'approval',
+      elements: [
+        { type: 'button', action_id: 'approval_force', value: a.id, style: 'danger', text: { type: 'plain_text', text: '그래도 전송' } },
+        { type: 'button', action_id: 'approval_edit', value: a.id, text: { type: 'plain_text', text: '수정 후 전송' } },
+        { type: 'button', action_id: 'approval_skip', value: a.id, text: { type: 'plain_text', text: '건너뛰기' } },
+      ],
+    })
+  }
+  return blocks
+}
+
+async function updateApprovalCard(
+  rt: Runtime,
+  a: Approval,
+  buttons: 'pending' | 'force' | 'none',
+  banner?: string,
+): Promise<void> {
+  try {
+    await rt.web.chat.update({
+      channel: a.cardChannel,
+      ts: a.cardTs,
+      text: `답변 승인 요청 — ${messageLink(a.channel, a.ts, a.threadTs)}`,
+      blocks: approvalBlocks(a, buttons, banner) as never,
+    })
+  } catch (err) {
+    console.error('[bridge] approval card update failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+async function draftForApproval(
+  rt: Runtime,
+  m: {
+    channel: string
+    ts: string
+    threadTs: string
+    sender: string
+    botId?: string
+    userText: string
+  },
+): Promise<void> {
+  const owner = [...rt.cfg.watchUserIds][0] ?? 'unknown'
+  const id = `${m.channel}:${m.ts}`
+  if (rt.approvals.has(id)) return
+  const prompt = [
+    '<slack_context>',
+    `  <channel_id>${m.channel}</channel_id>`,
+    `  <thread_ts>${m.threadTs}</thread_ts>`,
+    `  <message_ts>${m.ts}</message_ts>`,
+    `  <user_id>${m.sender || 'unknown'}</user_id>`,
+    ...(m.botId ? [`  <bot_id>${m.botId}</bot_id>`] : []),
+    '  <trigger>watched_mention</trigger>',
+    '</slack_context>',
+    '',
+    '<user_message>',
+    m.userText,
+    '</user_message>',
+    '',
+    `Note: <@${owner}> (the owner) is mentioned in <user_message>. You only DRAFT a`,
+    'reply. The owner reviews it and, if approved, it is posted under their name',
+    'in this thread. Do NOT post, draft or schedule anything in Slack yourself.',
+    'You may read the thread and related messages with the Slack read tools.',
+    '',
+    '- First decide whether the message asks the owner for something (a question,',
+    '  request, review, decision or task). If it is only an FYI/CC, a greeting or',
+    '  thanks, an automated notice, or otherwise needs no reply from the owner,',
+    '  respond with exactly one line: "NO_REPLY: <short reason>".',
+    '- Otherwise respond with ONLY the reply text, written in first person as the',
+    '  owner, in the language of the message, concise and natural for a work chat.',
+    ...(m.sender && m.sender !== owner
+      ? [`  Start it with a mention of the sender, exactly "<@${m.sender}> ".`]
+      : []),
+    '  No preamble ("Here is a draft"), no quotes around it, no meta commentary.',
+    '- Do not make decisions, promises or dates the owner has not made. If the',
+    '  answer needs something only the owner knows, write the best reply you can',
+    `  and then add a line that is exactly "${OWNER_NOTE_MARKER}" followed by a short`,
+    '  note telling the owner what to check or fill in before sending.',
+    '- Never include secrets, tokens, credentials or personal data.',
+    ...sessionContextLines(rt),
+    ...styleGuideLines(),
+  ].join('\n')
+
+  console.error(`[bridge] approval draft start channel=${m.channel} ts=${m.ts}`)
+  const outcome = await runClaude(prompt, undefined, { disallowedTools: SLACK_SEND_TOOLS })
+  if (!outcome.ok) {
+    console.error(`[bridge] approval draft failed channel=${m.channel} ts=${m.ts} error=${outcome.error}`)
+    await notifyOwner(rt, `⚠️ 답변 초안 작성 실패 — ${messageLink(m.channel, m.ts, m.threadTs)}\n${outcome.error}`)
+    return
+  }
+  const body = outcome.result.trim()
+  if (!body || NO_REPLY_RE.test(body)) {
+    console.error(
+      `[bridge] approval skipped (no reply needed) channel=${m.channel} ts=${m.ts}: ${clip(body, 200)}`,
+    )
+    return
+  }
+  const { reply, ownerNote } = splitOwnerNote(body)
+  const a: Approval = {
+    id,
+    channel: m.channel,
+    ts: m.ts,
+    threadTs: m.threadTs,
+    sender: m.sender,
+    original: m.userText,
+    draft: reply,
+    note: ownerNote,
+    cardChannel: rt.ownerDm,
+    cardTs: '',
+    status: 'pending',
+    createdAt: Date.now(),
+  }
+  try {
+    const res = await rt.web.chat.postMessage({
+      channel: rt.ownerDm,
+      text: `답변 승인 요청 — ${messageLink(a.channel, a.ts, a.threadTs)}`,
+      blocks: approvalBlocks(a, 'pending') as never,
+      ...(postUsername ? { username: postUsername } : {}),
+      unfurl_links: false,
+      unfurl_media: false,
+    })
+    a.cardChannel = (res.channel as string | undefined) ?? rt.ownerDm
+    a.cardTs = (res.ts as string | undefined) ?? ''
+  } catch (err) {
+    console.error('[bridge] approval card post failed:', err instanceof Error ? err.message : err)
+    return
+  }
+  rt.approvals.set(id, a)
+  void saveApprovals(rt.approvals)
+  console.error(`[bridge] approval card posted id=${id} card=${a.cardTs}`)
+}
+
+/** Has the owner replied in the thread after the mention? (best effort) */
+async function ownerRepliedSince(rt: Runtime, a: Approval): Promise<boolean> {
+  const owner = [...rt.cfg.watchUserIds][0]
+  if (!owner) return false
+  try {
+    const res = await rt.web.conversations.replies({
+      channel: a.channel,
+      ts: a.threadTs,
+      oldest: a.ts,
+      inclusive: false,
+      limit: 200,
+    })
+    const msgs = (res.messages ?? []) as Record<string, unknown>[]
+    return msgs.some((msg) => msg['user'] === owner && Number(msg['ts']) > Number(a.ts))
+  } catch (err) {
+    console.error('[bridge] conversations.replies failed (sending anyway):', err instanceof Error ? err.message : err)
+    return false
+  }
+}
+
+async function sendApproval(rt: Runtime, a: Approval, text: string, force: boolean): Promise<void> {
+  if (a.status !== 'pending') return
+  if (!rt.userWeb) {
+    await updateApprovalCard(rt, a, 'pending', '⚠️ SLACK_USER_TOKEN이 설정되지 않아 전송할 수 없습니다.')
+    return
+  }
+  a.status = 'sending'
+  a.draft = text
+  if (!force && (await ownerRepliedSince(rt, a))) {
+    a.status = 'pending'
+    await updateApprovalCard(rt, a, 'force', '⚠️ 이 스레드에 이미 직접 답하셨습니다. 그래도 보낼까요?')
+    return
+  }
+  let firstTs = ''
+  try {
+    for (const piece of chunk(toSlackMrkdwn(text))) {
+      const res = await rt.userWeb.chat.postMessage({
+        channel: a.channel,
+        thread_ts: a.threadTs,
+        text: piece,
+        unfurl_links: false,
+        unfurl_media: false,
+      })
+      if (!firstTs) firstTs = (res.ts as string | undefined) ?? ''
+    }
+  } catch (err) {
+    a.status = firstTs ? 'sent' : 'pending'
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error(`[bridge] approval send failed id=${a.id}:`, msg)
+    void saveApprovals(rt.approvals)
+    await updateApprovalCard(
+      rt,
+      a,
+      firstTs ? 'none' : 'pending',
+      `⚠️ 전송 ${firstTs ? '중 일부만 올라갔습니다' : '실패'}: ${msg}`,
+    )
+    return
+  }
+  a.status = 'sent'
+  a.sentTs = firstTs
+  void saveApprovals(rt.approvals)
+  console.error(`[bridge] approval sent id=${a.id} ts=${firstTs}`)
+  await updateApprovalCard(
+    rt,
+    a,
+    'none',
+    `✅ 전송했습니다 · <${messageLink(a.channel, firstTs || a.ts, a.threadTs)}|보낸 메시지 보기>`,
+  )
+}
+
+/** Socket Mode `interactive` payloads: card buttons and the edit modal. */
+async function handleInteractive(
+  rt: Runtime,
+  body: Record<string, unknown>,
+  ack: (response?: Record<string, unknown>) => Promise<void>,
+): Promise<void> {
+  const owner = [...rt.cfg.watchUserIds][0]
+  const actor = (body['user'] as Record<string, unknown> | undefined)?.['id'] as string | undefined
+
+  if (body['type'] === 'view_submission') {
+    const view = body['view'] as Record<string, unknown> | undefined
+    if (view?.['callback_id'] !== 'approval_edit') {
+      await ack()
+      return
+    }
+    const values = (view['state'] as Record<string, unknown> | undefined)?.['values'] as
+      | Record<string, Record<string, { value?: string }>>
+      | undefined
+    const text = values?.['draft']?.['text']?.value?.trim() ?? ''
+    if (!text) {
+      await ack({ response_action: 'errors', errors: { draft: '보낼 내용을 입력해 주세요.' } })
+      return
+    }
+    await ack()
+    const a = rt.approvals.get(view['private_metadata'] as string)
+    if (!a || actor !== owner) return
+    await sendApproval(rt, a, text, false)
+    return
+  }
+
+  await ack()
+  if (body['type'] !== 'block_actions') return
+  const action = ((body['actions'] as Record<string, unknown>[] | undefined) ?? [])[0]
+  const actionId = action?.['action_id'] as string | undefined
+  if (!actionId?.startsWith('approval_')) return
+  if (actor !== owner) return
+  const a = rt.approvals.get(action?.['value'] as string)
+  if (!a) {
+    console.error(`[bridge] approval action for unknown id=${String(action?.['value'])}`)
+    return
+  }
+  if (a.status !== 'pending') return
+
+  if (actionId === 'approval_send' || actionId === 'approval_force') {
+    await sendApproval(rt, a, a.draft, actionId === 'approval_force')
+  } else if (actionId === 'approval_skip') {
+    a.status = 'skipped'
+    void saveApprovals(rt.approvals)
+    await updateApprovalCard(rt, a, 'none', '⏭ 건너뛰었습니다.')
+  } else if (actionId === 'approval_edit') {
+    try {
+      await rt.web.views.open({
+        trigger_id: body['trigger_id'] as string,
+        view: {
+          type: 'modal',
+          callback_id: 'approval_edit',
+          private_metadata: a.id,
+          title: { type: 'plain_text', text: '답변 수정' },
+          submit: { type: 'plain_text', text: '전송' },
+          close: { type: 'plain_text', text: '취소' },
+          blocks: [
+            {
+              type: 'input',
+              block_id: 'draft',
+              label: { type: 'plain_text', text: '보낼 내용' },
+              element: {
+                type: 'plain_text_input',
+                action_id: 'text',
+                multiline: true,
+                max_length: 3000,
+                initial_value: clip(a.draft, 3000),
+              },
+            },
+          ],
+        } as never,
+      })
+    } catch (err) {
+      console.error('[bridge] views.open failed:', err instanceof Error ? err.message : err)
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1651,6 +2114,7 @@ async function main(): Promise<void> {
   const sessions = loadSessions()
   const botThreads = loadBotThreads()
   const tasks = loadTasks()
+  const approvals = loadApprovals()
 
   // Boot-time housekeeping: drop session mappings older than
   // `SESSION_MAX_AGE_MS`. Only persist to disk if anything actually changed,
@@ -1665,6 +2129,7 @@ async function main(): Promise<void> {
   }
   if (pruneOldSessions(botThreads, SESSION_MAX_AGE_MS) > 0) void saveBotThreads(botThreads)
   if (settleTasksAtBoot(tasks, SESSION_MAX_AGE_MS)) void saveTasks(tasks)
+  if (settleApprovalsAtBoot(approvals, SESSION_MAX_AGE_MS)) void saveApprovals(approvals)
 
   postUsername = cfg.displayName || undefined
   styleGuidePath = cfg.styleGuideFile
@@ -1727,7 +2192,39 @@ async function main(): Promise<void> {
     console.error('[bridge] warning: jira task threads may land in the read-only "Slack notifications" DM — set OWNER_DM_CHANNEL')
   }
 
-  const rt: Runtime = { web, cfg, sessions, botThreads, tasks, ownerDm, selfBotId, botUserId }
+  let userWeb: WebClient | null = null
+  if (cfg.userToken) {
+    userWeb = new WebClient(cfg.userToken)
+    try {
+      const who = await userWeb.auth.test()
+      const uid = who['user_id'] as string | undefined
+      console.error(`[bridge] user token: ${uid ?? '?'}${uid && uid !== owner ? ' (warning: not the owner)' : ''}`)
+    } catch (err) {
+      console.error('[bridge] user token auth.test failed:', err instanceof Error ? err.message : err)
+    }
+  }
+  console.error(`[bridge] approvals: ${cfg.watchRules.some((r) => r.mode === 'approve') ? 'on' : 'off'} (pending=${[...approvals.values()].filter((a) => a.status === 'pending').length}, user token=${userWeb ? 'set' : 'unset'})`)
+
+  const rt: Runtime = {
+    web,
+    cfg,
+    sessions,
+    botThreads,
+    tasks,
+    ownerDm,
+    selfBotId,
+    botUserId,
+    userWeb,
+    approvals,
+  }
+
+  // Approval card buttons + edit modal. Needs Interactivity turned on in the
+  // Slack app (Socket Mode delivers it — no request URL).
+  socket.on('interactive', async ({ body, ack }) => {
+    handleInteractive(rt, (body ?? {}) as Record<string, unknown>, ack).catch((err) => {
+      console.error('[bridge] handleInteractive threw:', err instanceof Error ? err.stack ?? err.message : err)
+    })
+  })
 
   socket.on('app_mention', async ({ event, ack }) => {
     await ack()
