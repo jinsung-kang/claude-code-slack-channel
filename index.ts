@@ -1086,6 +1086,13 @@ function splitOwnerNote(body: string): { reply: string; ownerNote: string } {
   return { reply: lines.slice(0, i).join('\n').trim(), ownerNote: note }
 }
 
+/** Start a reply with `<@uid> ` unless it already opens with that mention. */
+function withMention(text: string, uid: string | undefined): string {
+  if (!uid) return text
+  const tag = `<@${uid}>`
+  return text.trimStart().startsWith(tag) ? text : `${tag} ${text}`
+}
+
 /** Best-effort DM from the bot to the owner (first WATCH_USER_IDS entry). */
 async function notifyOwner(rt: Runtime, text: string): Promise<void> {
   if (!rt.ownerDm) return
@@ -1304,6 +1311,9 @@ async function handleMention(
       userText,
       asUser,
       doneWord,
+      // Reply to the person who asked. Not in the owner's own DM, and never to
+      // a bot (mentioning another bot could make it answer back).
+      mention: trigger !== 'owner_dm' && user && !botId && user !== rt.botUserId ? user : undefined,
     }),
   )
 }
@@ -1319,9 +1329,10 @@ async function runAndReply(
     userText: string
     asUser: boolean
     doneWord: string
+    mention?: string
   },
 ): Promise<void> {
-  const { channel, ts, threadTs, key, prompt, userText, asUser, doneWord } = a
+  const { channel, ts, threadTs, key, prompt, userText, asUser, doneWord, mention } = a
   const link = `https://slack.com/archives/${channel}/p${ts.replace('.', '')}${
     threadTs !== ts ? `?thread_ts=${threadTs}&cid=${channel}` : ''
   }`
@@ -1394,7 +1405,7 @@ async function runAndReply(
   }
   const { reply, ownerNote } = splitOwnerNote(body)
   if (reply.length > 0 || !ownerNote) {
-    await postReply(rt, channel, threadTs, reply.length > 0 ? reply : '_(empty response)_')
+    await postReply(rt, channel, threadTs, withMention(reply.length > 0 ? reply : '_(empty response)_', mention))
   }
   if (ownerNote) {
     await notifyOwner(rt, `📌 확인이 필요합니다 — ${link}\n${ownerNote}`)
@@ -1653,7 +1664,7 @@ async function draftForApproval(
     threadTs: m.threadTs,
     sender: m.sender,
     original: m.userText,
-    draft: reply,
+    draft: m.sender && m.sender !== owner && !m.botId ? withMention(reply, m.sender) : reply,
     note: ownerNote,
     cardChannel: rt.ownerDm,
     cardTs: '',
